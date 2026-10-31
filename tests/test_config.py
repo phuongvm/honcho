@@ -315,3 +315,27 @@ def test_langfuse_exporter_mode_rejects_unknown_value(
 
     with pytest.raises(ValueError):
         AppSettings(LANGFUSE_EXPORTER_MODE="bogus")  # pyright: ignore[reportArgumentType]
+
+
+def test_dialectic_query_limit_is_read_from_env() -> None:
+    """The peer chat query limit binds when the schema module is imported."""
+    import subprocess
+    import sys
+
+    probe = (
+        "from src.schemas.api import DialecticOptions\n"
+        + "DialecticOptions(query='x' * 40_000)\n"
+        + "try:\n"
+        + "    DialecticOptions(query='x' * 40_001)\n"
+        + "except ValueError:\n"
+        + "    print('rejected')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", probe],
+        env={**os.environ, "DIALECTIC_MAX_QUERY_LENGTH": "40000"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    assert result.stdout.strip() == "rejected"
