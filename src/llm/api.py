@@ -9,8 +9,8 @@ settings into concrete runtime ModelConfigs.
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator, Callable, Collection
-from typing import Any, Literal, TypeVar, overload
+from collections.abc import AsyncIterator, Callable, Collection, Sequence
+from typing import Any, Literal, TypeVar, cast, overload
 
 from pydantic import BaseModel
 from sentry_sdk.ai.monitoring import ai_track
@@ -23,6 +23,7 @@ from src.telemetry.reasoning_traces import log_reasoning_trace
 
 from .errors import llm_retry_condition
 from .executor import honcho_llm_call_inner
+from .messages import ChatMessage, UserMessage, coerce_messages
 from .runtime import (
     AttemptPlan,
     CapturedAgentSpan,
@@ -51,6 +52,12 @@ logger = logging.getLogger(__name__)
 M = TypeVar("M", bound=BaseModel)
 
 
+def _trace_messages(history: list[ChatMessage] | None) -> list[dict[str, Any]] | None:
+    if history is None:
+        return None
+    return [message.model_dump(mode="json") for message in history]
+
+
 @overload
 async def honcho_llm_call(
     *,
@@ -75,7 +82,7 @@ async def honcho_llm_call(
     max_forced_iterations: int = 3,
     budget_line: BudgetLine | None = None,
     final_call_tools: list[dict[str, Any]] | None = None,
-    messages: list[dict[str, Any]] | None = None,
+    messages: Sequence[ChatMessage | dict[str, Any]] | None = None,
     enable_retry: bool = True,
     retry_attempts: int = 3,
     max_input_tokens: int | None = None,
@@ -111,7 +118,7 @@ async def honcho_llm_call(
     max_forced_iterations: int = 3,
     budget_line: BudgetLine | None = None,
     final_call_tools: list[dict[str, Any]] | None = None,
-    messages: list[dict[str, Any]] | None = None,
+    messages: Sequence[ChatMessage | dict[str, Any]] | None = None,
     enable_retry: bool = True,
     retry_attempts: int = 3,
     max_input_tokens: int | None = None,
@@ -147,7 +154,7 @@ async def honcho_llm_call(
     max_forced_iterations: int = 3,
     budget_line: BudgetLine | None = None,
     final_call_tools: list[dict[str, Any]] | None = None,
-    messages: list[dict[str, Any]] | None = None,
+    messages: Sequence[ChatMessage | dict[str, Any]] | None = None,
     enable_retry: bool = True,
     retry_attempts: int = 3,
     max_input_tokens: int | None = None,
@@ -183,7 +190,7 @@ async def honcho_llm_call(
     max_forced_iterations: int = 3,
     budget_line: BudgetLine | None = None,
     final_call_tools: list[dict[str, Any]] | None = None,
-    messages: list[dict[str, Any]] | None = None,
+    messages: Sequence[ChatMessage | dict[str, Any]] | None = None,
     enable_retry: bool = True,
     retry_attempts: int = 3,
     max_input_tokens: int | None = None,
@@ -230,6 +237,9 @@ async def honcho_llm_call(
             telemetry.track_name = track_name
 
     runtime_model_config = resolve_runtime_model_config(model_config)
+    # Typed once here; everything below carries `history`, and each attempt
+    # renders it for its own provider.
+    history = coerce_messages(messages) if messages else None
 
     # Caller kwargs left at None are resolved downstream by
     # effective_config_for_call against whichever ModelConfig wins the
@@ -300,7 +310,7 @@ async def honcho_llm_call(
                 selected_config=plan.selected_config,
                 plan=plan,
                 telemetry=telemetry,
-                messages=messages,
+                messages=history,
             )
         response = await honcho_llm_call_inner(
             plan.provider,
@@ -321,7 +331,7 @@ async def honcho_llm_call(
             selected_config=plan.selected_config,
             plan=plan,
             telemetry=telemetry,
-            messages=messages,
+            messages=history,
             validate_response=validate_response,
         )
         return response
@@ -400,13 +410,33 @@ async def honcho_llm_call(
             reraise=True,
         )(decorated)
 
+    def _trace_thinking_budget() -> int | None:
+        # Trace log should reflect what got applied, so fall back to the
+        # runtime config's value when the caller left the kwarg unset.
+        return (
+            thinking_budget_tokens
+            if thinking_budget_tokens is not None
+            else runtime_model_config.thinking_budget_tokens
+        )
+
+    def _trace_reasoning_effort() -> ReasoningEffortType:
+        if reasoning_effort is not None:
+            return reasoning_effort
+        config_effort = runtime_model_config.thinking_effort
+        return cast(ReasoningEffortType, config_effort) if config_effort else None
+
+    def _trace_stop_seqs() -> list[str] | None:
+        return (
+            stop_seqs if stop_seqs is not None else runtime_model_config.stop_sequences
+        )
+
     if not tools or not tool_executor:
         toolless_hit_input_token_cap = False
-        toolless_messages = messages
+        toolless_messages = history
         if max_input_tokens is not None:
             from .conversation import count_message_tokens, truncate_messages_to_fit
 
-            base_messages = messages or [{"role": "user", "content": prompt}]
+            base_messages = history or [UserMessage(content=prompt)]
             toolless_hit_input_token_cap = (
                 count_message_tokens(base_messages) > max_input_tokens
             )
@@ -512,8 +542,11 @@ async def honcho_llm_call(
                 prompt=prompt,
                 response=result,
                 max_tokens=max_tokens,
-                stop_seqs=stop_seqs,
-                messages=messages or [{"role": "user", "content": prompt}],
+                thinking_budget_tokens=_trace_thinking_budget(),
+                reasoning_effort=_trace_reasoning_effort(),
+                json_mode=json_mode,
+                stop_seqs=_trace_stop_seqs(),
+                messages=_trace_messages(history),
             )
         return result
 
@@ -532,7 +565,7 @@ async def honcho_llm_call(
         result = await execute_tool_loop(
             prompt=prompt,
             max_tokens=max_tokens,
-            messages=messages,
+            messages=history,
             tools=tools,
             tool_choice=tool_choice,
             tool_executor=tool_executor,
@@ -592,7 +625,13 @@ async def honcho_llm_call(
             prompt=prompt,
             response=result,
             max_tokens=max_tokens,
-            stop_seqs=stop_seqs,
-            messages=messages or [{"role": "user", "content": prompt}],
+            thinking_budget_tokens=_trace_thinking_budget(),
+            reasoning_effort=_trace_reasoning_effort(),
+            json_mode=json_mode,
+            stop_seqs=_trace_stop_seqs(),
+            messages=_trace_messages(history),
         )
     return result
+
+
+__all__ = ["honcho_llm_call"]
