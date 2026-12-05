@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
+## [0.7.0] - 2026-12-04
+
+### Added
+
+- Experimental, off unless `HONCHO_EXPERIMENTAL=1` is set: the `honcho ingest` commands, `peer`/`session` `exclude` and `include`, and `workspace create --auto` below. They're labeled "Experimental" in help, may change or stop working without notice, and without the variable exit 1 with an `EXPERIMENTAL` error
+- `honcho ingest import FILE`, `honcho ingest status` and `honcho ingest derive`: import a connector's export (`records.jsonl`, one ingest record per line, or `-` for stdin) into an auto workspace, review what it became, and derive it. `import` stores records without deriving them unless `--derive now` is passed, reports created, duplicate and rejected records, and can be run again safely. `status` shows records by derivation state and the tokens waiting to be derived, and numbers the people and sessions the import created, most records first, with each person's source accounts and whether each is modeled. `derive` releases every deferred record; `--watch` follows the queue until derivation finishes. Needs a workspace or admin key and an auto workspace
+- `honcho ingest from <source>`: runs an installed connector (registered under the `honcho.ingest_sources` entry point) and imports what it reads the way `ingest import` does, one container at a time. With no source it lists the installed ones; `honcho ingest from <source> --help` shows the source's own options. It checks the workspace is an auto workspace before reading
+- `honcho ingest import FILE --check`: validates every line against the ingest record format and reports the invalid ones, counts by source, containers and authors, and how many bot records an import would hold back. Sends nothing and needs no workspace or credentials
+- `honcho ingest import` holds back bot records no person interacted with: kept only when a person replied in their reply chain or @-mentioned the bot in the same conversation (`--bots interacted`, the default). `--bots all` imports every record, `--bots none` no bot records; the summary reports how many were held back
+- `honcho peer exclude/include` and `honcho session exclude/include`: before `ingest derive`, stop deriving about an imported person (`observe_me` off) or from an imported session (reasoning off; it is still summarized). They take a number from the last `ingest status`, an ID, or a display name that matches one imported person or session; a name that matches none is an error, never a new peer or session
+- `honcho ingest link`, `honcho ingest unlink` and `honcho ingest reset`: when one person shows up as several accounts in a dry run, `honcho ingest link 1 24 --reset` resets the import (deleting the imported sessions and waiting; people, exclusions and links stay), maps every account of the others to the first, and asks you to import again. A link never moves what was already imported. People are found before the reset, so the numbers from `ingest status` stay right. `--keep <peer-id>` keeps any peer, `unlink` takes one account back out the same way, and `reset` runs on its own
+- `honcho workspace create NAME --auto` creates an auto workspace. An existing workspace that isn't auto can't be made auto, and the command says so
+- `honcho doctor` shows the server's experimental features that are on, from `GET /v3/experimental`; a server without that listing fails no check
+- A server's 405 (a feature it has off, such as an experimental one) is a `FEATURE_DISABLED` error carrying the server's message, which names the setting that turns it on, rather than a generic `API_ERROR`
+- `honcho ingest suggestions`: refreshes and lists, numbered, the accounts across sources that look like one person, with the evidence. Each is labelled with the stage that made it and its confidence (`rules:high`, `rules:low`, and `model:high` for a pair the organizer's model groups, or `model:low` when its two accounts are in one source; `--only` filters by label). `accept` links each suggestion's accounts the way `ingest link` does, by number or by label (`accept rules:high`), with `--reset` and `--keep`, and `dismiss` keeps them apart for good. The table shows the person accepting keeps (`keeps`), and with `--status all`, each suggestion's status (#1630, #1670)
+- `honcho ingest suggestions` also lists accounts that look like bots their source didn't flag and sessions whose records come mostly from bots, with a `kind` column, and `--kind` lists one kind. Accepting one by number stops modeling it, as `peer exclude` or `session exclude` does, with no reset. A label such as `rules:high` accepts same-person suggestions only unless `--kind` says otherwise. `honcho ingest status` shows the open suggestions by kind (#1630)
+- `honcho ingest import` takes edits and deletes during the dry run (before the workspace first derives): a record sent again with a later `revised_at` replaces it, a line `{"op": "delete", ...}` removes it for good, and the summary counts updated and deleted records; `--check` validates deletes too. `--derive auto` stores records for later during the dry run and derives them as they arrive after it. `honcho ingest status` lists the sources connectors follow, with each one's last sync, newest record and last error (#1630)
+- `honcho ingest from <source> --follow`: for a source that can (`discord`, `github`), catches up from the position it saved in Honcho, then follows the source live until stopped with Ctrl-C or SIGTERM, when it sends what's pending and saves its position. Records are sent with `--derive auto` unless `--derive` says otherwise. A bot record waits up to `--bot-window` minutes (60) for a person to reply to or mention the bot. A second runner on the same source, or a reset that forgot its position, stops it with a `SYNC_CONFLICT` error. Discord follows new messages, edits and deletes over the live connection; GitHub polls every `--interval` seconds (300) (#1630)
+- `honcho ingest suggestions undo N` takes back a link the organizer applied or one you accepted, during the dry run, with its records. `honcho ingest decisions` lists who decided who is who and why, newest first, with `--person` for one person. `honcho ingest suggestions --status applied` lists the links the organizer made, and the open list points to them (#1630)
+
+### Changed
+
+- Requires `honcho-ai` 2.11.0 or later
+- `honcho ingest link`, `unlink` and `suggestions accept` move the stored records at once during the dry run and say how many moved; `--reset` is needed only after the dry run (#1630)
+
+### Fixed
+
+- `uvx honcho-cli <command>` runs the CLI. The package now also installs a `honcho-cli` executable alongside `honcho`; before, uvx stopped with "An executable named `honcho-cli` is not provided", so the documented `uvx honcho-cli` and a one-line `uvx honcho-cli install` both failed
+
+## [0.6.0] - 2026-11-10
+
+### Added
+
+- `honcho workspace replay --from <id> --to <id>`: copy a workspace by replaying it. Workspace, peer and session metadata and configuration, session membership and scopes are copied, then every message is re-sent in order with its original `created_at`, so the destination derives its own conclusions, summaries and peer cards; nothing derived is copied. `--from-url` / `--to-url` (and `HONCHO_FROM_API_KEY` / `HONCHO_TO_API_KEY`) put either side on another Honcho instance, and the configured credentials are never sent to an instance they were not issued for. `--num-sessions N` replays only the N sessions with the most recent message, `--dry-run` reads both sides without writing and says, for each session, whether a replay will create it, resume it, find it up to date, or skip it as a conflict, and a rerun resumes by skipping messages the destination already has. A destination session whose messages differ from the source is left untouched and reported. In a terminal the command prints a short report and the `queue-status` command that shows derivation on the destination; `--json` prints the same facts as one object. Both reports count the conclusions in the source (`not_copied`), because conclusions and peer cards written through the API have no source message and are not recreated. The destination session has the source's current members from its first message, so a peer that joined late observes the whole session. With a workspace-scoped key, a source that has no sessions and no peers is reported as `NOTHING_TO_REPLAY` and is not created. Per-message configuration is not stored by Honcho and cannot be replayed (#1573)
+
+### Fixed
+
+- `honcho --version`, the update check and the `X-Honcho-Host` header report the installed version. `__version__` was a hardcoded string that the 0.5.0 release did not bump, so a 0.5.0 install reported itself as 0.4.0, and the update check told 0.5.0 users that 0.5.0 was available. The version is now read from the installed package metadata (#1571)
+
 ## [0.5.0] - 2026-11-05
 
 ### Added

@@ -43,6 +43,10 @@ TRACING = false
 # Per-connection establish timeout (seconds) so a single connection attempt
 # fails fast instead of hanging when the server/pooler is unreachable.
 CONNECT_TIMEOUT_SECONDS = 2
+# Time budget for each message search and grep (milliseconds; 0 disables).
+# Covers the whole search; a search that runs out returns 504. A lower
+# statement_timeout already set on the database or role is kept.
+SEARCH_STATEMENT_TIMEOUT_MS = 60000
 # Seconds a migrator waits for another migrator's lock before failing.
 MIGRATION_LOCK_WAIT_SECONDS = 300
 
@@ -119,6 +123,8 @@ STALE_SESSION_TIMEOUT_MINUTES = 5
 # every seconds-scale poll (0.0 = run every poll, legacy behavior).
 STALE_WORK_UNIT_CLEANUP_INTERVAL_SECONDS = 60.0
 # QUEUE_ERROR_RETENTION_SECONDS = 2592000  # 30 days
+# How long a message write's receipt and its outcomes are kept, from the write
+# RECEIPT_RETENTION_SECONDS = 518400  # 6 days
 DEDUPLICATE = true
 LOG_OBSERVATIONS = false
 MAX_INPUT_TOKENS = 25000
@@ -231,6 +237,18 @@ model = "gpt-5.4-mini"
 # transport = "anthropic"
 # model = "claude-haiku-4-5"
 
+# Auto-workspace organizer (experimental): past the identity rules, one model
+# call reads the roster of accounts and groups the ones that are one person.
+[organizer]
+MODEL_ENABLED = true  # false: the identity rules only
+ROSTER_MAX_TOKENS = 100000  # longer rosters are read in batches
+ROSTER_MAX_OUTPUT_TOKENS = 16000
+CONCURRENCY = 4  # a long roster's batches read at a time
+
+[organizer.model_config]  # skipped while this transport has no API key
+transport = "anthropic"
+model = "claude-sonnet-5-5"
+
 # Dream settings
 [dream]
 ENABLED = true
@@ -250,7 +268,7 @@ NOTES_MODE = "off"  # off | shadow | on
 NOTES_MAX_TOKENS = 3000
 # WRITE_WINDOW_ITERATIONS = 2  # default: 15% of each specialist's limit
 HISTORY_ENABLED = true
-HISTORY_RETENTION_DAYS = 30
+# HISTORY_RETENTION_DAYS = 30  # default: unset, history is kept forever
 
 [dream.deduction_model_config]
 transport = "openai"
@@ -275,6 +293,17 @@ INCLUDE_LEVELS = ["explicit", "deductive"]
 [webhook]
 SECRET = ""
 MAX_WORKSPACE_LIMIT = 10
+
+# Experimental features, each off unless turned on here or with its
+# EXPERIMENTAL_<FEATURE>_ENABLED environment variable.
+[experimental]
+# Auto workspaces and the ingest API. Off, no new workspace can be created auto
+# and every ingest route refuses (405).
+AUTO_WORKSPACES_ENABLED = false
+
+# Conclusion graph settings
+[graph]
+MAX_CONCLUSIONS = 150000
 
 # Prometheus metrics settings (pull-based metrics)
 [metrics]

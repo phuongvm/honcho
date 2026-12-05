@@ -4,6 +4,7 @@ import base64
 import json
 import time
 from collections.abc import Mapping
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -44,7 +45,7 @@ async def test_nous_backend_auto_refresh_on_401_json_object_mode() -> None:
             )
         )
     ]
-    mock_success_response.usage = Mock(completion_tokens=15)
+    mock_success_response.usage = SimpleNamespace(prompt_tokens=10, completion_tokens=15)
 
     mock_client.chat.completions.create = AsyncMock(
         side_effect=[
@@ -172,7 +173,7 @@ async def test_nous_backend_stream_auto_refresh() -> None:
             )
         # Return an async iterator simulating a stream
         return FakeAsyncIterator(
-            [Mock(choices=[Mock(delta=Mock(content="Hello"))], usage=Mock(completion_tokens=1))]
+            [Mock(choices=[Mock(delta=Mock(content="Hello"))], usage=SimpleNamespace(prompt_tokens=5, completion_tokens=1))]
         )
 
     mock_client.chat.completions.create = AsyncMock(side_effect=create_side_effect)

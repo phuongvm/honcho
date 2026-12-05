@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import datetime
 import logging
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from enum import Enum
-from typing import Any, cast, final
+from typing import Any, cast, final, get_args
 
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
@@ -145,6 +144,12 @@ embed_now_tasks_shed_counter = NamespacedCounter(
     ["namespace"],
 )
 
+ingest_records_counter = NamespacedCounter(
+    "ingest_records",
+    "Records received through the ingest API, by outcome (created, duplicate, rejected) and, for rejected records, reason",
+    ["namespace", "outcome", "reason"],
+)
+
 pagination_offset_shim_counter = NamespacedCounter(
     "pagination_offset_shim",
     "Offset-paginated list requests served by the offset shim, by outcome: first (page 1, always a fresh query), hit (sought from a stored position) or miss (no stored position, so an OFFSET query)",
@@ -154,6 +159,39 @@ pagination_offset_shim_counter = NamespacedCounter(
 embed_now_tasks_in_flight_gauge = NamespacedGauge(
     "embed_now_tasks_in_flight",
     "Immediate-embed background tasks currently in flight for this process",
+    ["namespace"],
+)
+
+# Sized against GRAPH_MAX_CONCLUSIONS; see docs/v3/contributing/configuration.mdx
+graph_conclusions = NamespacedHistogram(
+    "graph_conclusions",
+    "Conclusions in each graph that GET /graph built",
+    ["namespace"],
+    buckets=(
+        1_000,
+        10_000,
+        50_000,
+        100_000,
+        200_000,
+        300_000,
+        500_000,
+        750_000,
+        1_000_000,
+    ),
+)
+
+graph_stage_seconds = NamespacedHistogram(
+    "graph_stage_seconds",
+    "Seconds each stage of GET /graph took: probe (the size check), wait (for "
+    + "another graph build in this process), db, build and encode",
+    ["namespace", "stage"],
+    buckets=(0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 120),
+)
+
+graph_refused_counter = NamespacedCounter(
+    "graph_refused",
+    "GET /graph requests refused because the graph has more than "
+    + "GRAPH_MAX_CONCLUSIONS conclusions",
     ["namespace"],
 )
 
@@ -194,6 +232,15 @@ dreamer_tokens_processed_counter = TenantScopedCounter(
     "dreamer_tokens_processed",
     "Total tokens processed by the dreamer",
     ["namespace", "tenant_id", "specialist_name", "token_type"],
+)
+
+# The organizer decisions a model makes: which accounts are one person.
+ORGANIZER_DECISIONS = ("identity",)
+
+organizer_tokens_processed_counter = TenantScopedCounter(
+    "organizer_tokens_processed",
+    "Total tokens the auto-workspace organizer's models spent, every call counted",
+    ["namespace", "tenant_id", "decision", "token_type"],
 )
 
 # CloudEvents emitter health metrics. Split intentional (sampled out) vs unintentional
@@ -245,6 +292,14 @@ telemetry_buffer_size_gauge = NamespacedGauge(
 message_embeddings_pending_gauge = NamespacedGauge(
     "message_embeddings_pending",
     "MessageEmbedding rows awaiting embedding (sync_state='pending'). "
+    + "Service-wide DB count, reported independently by every API replica — "
+    + "aggregate with max(), never sum()",
+    ["namespace"],
+)
+
+ingest_records_pending_gauge = NamespacedGauge(
+    "ingest_records_pending",
+    "Ingest records committed but not yet turned into queue work. "
     + "Service-wide DB count, reported independently by every API replica — "
     + "aggregate with max(), never sum()",
     ["namespace"],
@@ -315,30 +370,6 @@ deriver_queue_work_units_claimed_gauge = NamespacedGauge(
     + "in flight. Service-wide DB count, reported independently by every API "
     + "replica — aggregate with max() or avg(), never sum()",
     ["namespace"],
-)
-
-# Per-tenant fairness (DERIVER_TENANT_FAIRNESS_METRICS). The claim runs on the
-# service session with no tenant bound, so tenant_id is passed explicitly, never
-# taken from TenantScopedCounter's ambient tenant.
-deriver_claims_counter = NamespacedCounter(
-    "deriver_claims",
-    "Work units claimed, by the tenant they belong to",
-    ["namespace", "tenant_id"],
-)
-
-deriver_claim_wait_seconds = NamespacedHistogram(
-    "deriver_claim_wait_seconds",
-    "Time from a work unit's oldest pending item to its claim, by tenant",
-    ["namespace", "tenant_id"],
-    buckets=(0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600),
-)
-
-deriver_inflight_units_gauge = NamespacedGauge(
-    "deriver_inflight_units",
-    "Work units held by a live claim, by tenant. A series exists only while the "
-    + "tenant has work in flight. Service-wide DB count, reported independently by "
-    + "every API replica — aggregate with max() or avg(), never sum()",
-    ["namespace", "tenant_id"],
 )
 
 deriver_queue_items_pending_gauge = NamespacedGauge(
@@ -470,11 +501,34 @@ class PrometheusMetrics:
         except Exception as e:
             self._handle_metric_error("record_embed_now_task_shed", e)
 
+    def record_ingest_records(self, *, outcome: str, reason: str, count: int) -> None:
+        """Count ingest records by outcome; `reason` is "" unless rejected."""
+        try:
+            ingest_records_counter.labels(outcome=outcome, reason=reason).inc(count)
+        except Exception as e:
+            self._handle_metric_error("record_ingest_records", e)
+
     def record_pagination_offset_shim(self, outcome: PaginationShimOutcomes) -> None:
         try:
             pagination_offset_shim_counter.labels(outcome=outcome.value).inc()
         except Exception as e:
             self._handle_metric_error("record_pagination_offset_shim", e)
+
+    def record_graph_built(
+        self, *, conclusions: int, stages: Mapping[str, float]
+    ) -> None:
+        try:
+            graph_conclusions.labels().observe(conclusions)
+            for stage, seconds in stages.items():
+                graph_stage_seconds.labels(stage=stage).observe(seconds)
+        except Exception as e:
+            self._handle_metric_error("record_graph_built", e)
+
+    def record_graph_refused(self) -> None:
+        try:
+            graph_refused_counter.labels().inc()
+        except Exception as e:
+            self._handle_metric_error("record_graph_refused", e)
 
     def set_embed_now_tasks_in_flight(self, count: int) -> None:
         try:
@@ -501,21 +555,6 @@ class PrometheusMetrics:
             ).inc()
         except Exception as e:
             self._handle_metric_error("record_dialectic_call", e)
-
-    def record_deriver_claims(
-        self, claims: Iterable[tuple[str | None, datetime.datetime]]
-    ) -> None:
-        """Count each claimed unit and its wait, from (tenant_id, oldest_created_at)."""
-        try:
-            now = datetime.datetime.now(datetime.UTC)
-            for tenant_id, oldest_created_at in claims:
-                tenant = tenant_id or ""
-                deriver_claims_counter.labels(tenant_id=tenant).inc()
-                deriver_claim_wait_seconds.labels(tenant_id=tenant).observe(
-                    max(0.0, (now - oldest_created_at).total_seconds())
-                )
-        except Exception as e:
-            self._handle_metric_error("record_deriver_claims", e)
 
     def record_deriver_queue_item(
         self,
@@ -588,6 +627,16 @@ class PrometheusMetrics:
             ).inc(count)
         except Exception as e:
             self._handle_metric_error("record_dreamer_tokens", e)
+
+    def record_organizer_tokens(
+        self, *, count: int, decision: str, token_type: str
+    ) -> None:
+        try:
+            organizer_tokens_processed_counter.labels(
+                decision=decision, token_type=token_type
+            ).inc(count)
+        except Exception as e:
+            self._handle_metric_error("record_organizer_tokens", e)
 
     def record_telemetry_event_emitted(self, *, event_type: str) -> None:
         try:
@@ -746,6 +795,15 @@ class PrometheusMetrics:
                     )
             # ai: embed_now fast path runs as an API-process background task
             self._touch(embed_now_tasks_shed_counter)
+            self._touch(graph_refused_counter)
+            # The ingest route runs in the API process: every outcome, and every
+            # rejection reason for the rejected outcome.
+            from src.schemas.api import IngestRejectionReason
+
+            self._touch(ingest_records_counter, outcome="created", reason="")
+            self._touch(ingest_records_counter, outcome="duplicate", reason="")
+            for reason in get_args(IngestRejectionReason):
+                self._touch(ingest_records_counter, outcome="rejected", reason=reason)
             self.set_embed_now_tasks_in_flight(0)
             # ai: only processes that can take the shim path emit it (see src/utils/pagination.py)
             if settings.CACHE.ENABLED and settings.CACHE.PAGINATION_OFFSET_SHIM:
@@ -785,6 +843,14 @@ class PrometheusMetrics:
                     self._touch(
                         dreamer_tokens_processed_counter,
                         specialist_name=specialist.name,
+                        token_type=token_type.value,
+                    )
+            # organizer tokens: decision x token_type (the organize task runs here).
+            for decision in ORGANIZER_DECISIONS:
+                for token_type in TokenTypes:
+                    self._touch(
+                        organizer_tokens_processed_counter,
+                        decision=decision,
                         token_type=token_type.value,
                     )
             # summary rejections: summary_type x reason.
@@ -827,11 +893,11 @@ class PrometheusMetrics:
         excluded_work_units: int = 0,
         excluded_work_units_by_tenant: Mapping[str, int] | None = None,
         claimed_work_units: int = 0,
-        inflight_units_by_tenant: Mapping[str, int] | None = None,
         pending_items: int = 0,
         oldest_pending_age_seconds: float = 0.0,
         embeddings_pending: int = 0,
         embeddings_pending_due: int = 0,
+        ingest_pending: int = 0,
     ) -> None:
         try:
             deriver_queue_work_units_eligible_gauge.labels().set(eligible_work_units)
@@ -847,21 +913,13 @@ class PrometheusMetrics:
                     tenant_id=tenant_id
                 ).set(count)
             deriver_queue_work_units_claimed_gauge.labels().set(claimed_work_units)
-            # region ai
-            # None means the fairness flag is off, so the gauge keeps no series at
-            # all. Otherwise rebuilt each pass, like the excluded-by-tenant gauge:
-            # a tenant whose work finished must lose its series.
-            # endregion
-            if inflight_units_by_tenant is not None:
-                deriver_inflight_units_gauge.clear()
-                for tenant_id, count in inflight_units_by_tenant.items():
-                    deriver_inflight_units_gauge.labels(tenant_id=tenant_id).set(count)
             deriver_queue_items_pending_gauge.labels().set(pending_items)
             deriver_queue_oldest_pending_age_seconds_gauge.labels().set(
                 oldest_pending_age_seconds
             )
             message_embeddings_pending_gauge.labels().set(embeddings_pending)
             message_embeddings_pending_due_gauge.labels().set(embeddings_pending_due)
+            ingest_records_pending_gauge.labels().set(ingest_pending)
         except Exception as e:
             self._handle_metric_error("set_deriver_metrics", e)
 

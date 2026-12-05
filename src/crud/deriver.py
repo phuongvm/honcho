@@ -206,6 +206,45 @@ def queue_item_tenant_match() -> ColumnElement[bool] | None:
     return models.QueueItem.tenant_id == tenant
 
 
+def queue_ids_locked_in_order(*conditions: ColumnElement[bool]) -> Select[Any]:
+    """Ids of the matching queue rows, locked in id order, for an ``id IN (...)`` write.
+
+    A predicate UPDATE or DELETE locks rows in whatever order its plan scans
+    them, so two of them over overlapping rows can deadlock. Every multi-row
+    write that can overlap another goes through this.
+    """
+    return (
+        select(models.QueueItem.id)
+        .where(*conditions)
+        .order_by(models.QueueItem.id)
+        .with_for_update()
+    )
+
+
+async def delete_queue_items_and_claims(
+    db: AsyncSession,
+    queue_conditions: Sequence[Sequence[ColumnElement[bool]]],
+    claim_condition: ColumnElement[bool],
+) -> None:
+    """Delete queue rows, then the claim rows on their work units, in the caller's transaction.
+
+    ``queue_conditions`` holds one predicate set per DELETE, run in order.
+    Queue rows go first and in id order: a worker marking its batch done
+    updates its queue rows (the batch trigger then locks the unit's
+    ``queue_item_batches`` row) and then its claim row, so taking the claim
+    rows first deadlocks against it.
+    """
+    tenant_match = queue_item_tenant_match()
+    for conditions in queue_conditions:
+        where = [*conditions] if tenant_match is None else [*conditions, tenant_match]
+        await db.execute(
+            delete(models.QueueItem).where(
+                models.QueueItem.id.in_(queue_ids_locked_in_order(*where))
+            )
+        )
+    await db.execute(delete(models.ActiveQueueSession).where(claim_condition))
+
+
 # The claim ranks this many of each tenant's oldest eligible units for each
 # worker (see claim_rows_query).
 CLAIM_CANDIDATE_FANOUT = 4
@@ -553,17 +592,8 @@ async def get_deriver_metrics(
         else 0
     )
     claimed_count = (await db.execute(claimed)).scalar_one()
-    inflight_by_tenant: dict[str, int] | None = None
-    if settings.DERIVER.TENANT_FAIRNESS_METRICS:
-        inflight_by_tenant = {
-            tenant_id or "": int(count)
-            for tenant_id, count in await db.execute(
-                select(models.ActiveQueueSession.tenant_id, func.count())
-                .where(models.ActiveQueueSession.last_updated >= stale_claim_cutoff())
-                .group_by(models.ActiveQueueSession.tenant_id)
-            )
-        }
     pending_count, oldest_age = (await db.execute(pending)).one()
+    ingest_pending, ingest_due = await _ingest_pending_counts(db)
     embeddings_pending, embeddings_due = (
         (await db.execute(embeddings)).one() if count_embeddings else (0, 0)
     )
@@ -574,12 +604,31 @@ async def get_deriver_metrics(
         excluded_work_units_by_tenant=excluded_by_tenant,
         paused_tenants=int(paused_count),
         claimed_work_units=int(claimed_count),
-        inflight_units_by_tenant=inflight_by_tenant,
         pending_items=int(pending_count),
         oldest_pending_age_seconds=float(oldest_age),
         embeddings_pending=int(embeddings_pending),
         embeddings_pending_due=int(embeddings_due),
+        ingest_pending=ingest_pending,
+        ingest_pending_due=ingest_due,
     )
+
+
+async def _ingest_pending_counts(db: AsyncSession) -> tuple[int, int]:
+    """Pending ingest records, and those the sweep should wake a deriver for.
+
+    Due: old enough that the sweep, not their own request, queues them, and
+    young enough to be worth waking a deriver for (see SWEEP_WAKE_WINDOW).
+    """
+    from src.deriver.ingest_enqueue import sweep_due_clause  # noqa: PLC0415
+
+    total, due = (
+        await db.execute(
+            select(func.count(), func.count().filter(sweep_due_clause())).where(
+                models.IngestRecord.derivation == "pending"
+            )
+        )
+    ).one()
+    return int(total), int(due)
 
 
 async def get_queue_status(

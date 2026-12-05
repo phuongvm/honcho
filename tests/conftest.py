@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import datetime
 import logging
 import os
 import re
@@ -137,6 +138,8 @@ _RUNTIME_MOCK_TEST_BLOCKLIST_PREFIXES = (
     # Pure prompt-rendering tests — string assembly only, no DB needed.
     "tests/deriver/test_prompts.py",
     "tests/utils/test_custom_instructions_prompts.py",
+    # Graph rows to columns to an Arrow stream — no DB needed.
+    "tests/utils/test_graph_arrow.py",
     # Pure JWT scope tests — operate on src.security directly, no DB needed.
     "tests/test_security.py",
     "tests/test_generate_jwt_script.py",
@@ -159,6 +162,7 @@ _DB_FREE_TEST_PREFIXES = (
     "tests/crud/test_session_scope_clauses.py",
     "tests/deriver/test_prompts.py",
     "tests/utils/test_custom_instructions_prompts.py",
+    "tests/utils/test_graph_arrow.py",
     "tests/test_security.py",
     "tests/test_generate_jwt_script.py",
     "tests/mock_provider/",
@@ -753,6 +757,16 @@ async def sample_data(
     yield test_workspace, test_peer
 
 
+@pytest_asyncio.fixture
+async def auto_data(
+    db_session: AsyncSession, sample_data: tuple[Workspace, Peer]
+) -> tuple[Workspace, Peer]:
+    """`sample_data` with its workspace made an auto workspace, which ingest needs."""
+    sample_data[0].auto_enabled_at = datetime.datetime.now(datetime.UTC)
+    await db_session.commit()
+    return sample_data
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def _reset_fleet_cache():  # pyright: ignore[reportUnusedFunction]
     """Drop the fleet coordination keys around each test.
@@ -784,6 +798,21 @@ def _reset_vector_namespace_cache():  # pyright: ignore[reportUnusedFunction]
     reset_prefix_cache()
     yield
     reset_prefix_cache()
+
+
+@pytest.fixture(autouse=True)
+def _auto_workspaces_on():  # pyright: ignore[reportUnusedFunction]
+    """Turn auto workspaces on, as a server that uses ingest does.
+
+    They're off by default; tests/routes/test_auto_workspaces_off.py turns
+    them off again to check the server refuses them. Set by hand, not with
+    `monkeypatch`: requesting it here would move its teardown after other
+    autouse fixtures', which some tests' patches depend on.
+    """
+    previous = settings.EXPERIMENTAL.AUTO_WORKSPACES_ENABLED
+    settings.EXPERIMENTAL.AUTO_WORKSPACES_ENABLED = True
+    yield
+    settings.EXPERIMENTAL.AUTO_WORKSPACES_ENABLED = previous
 
 
 @pytest.fixture(autouse=True)
@@ -854,6 +883,24 @@ def mock_langfuse():
             if isinstance(handler, TestHandler):
                 handler.close()
                 logging.getLogger().removeHandler(handler)
+
+
+@pytest.fixture(autouse=True)
+def organizer_model_work_off():
+    """The organizer makes no model calls unless a test turns its model on.
+
+    The server's default is on; a test that wants model work sets
+    `settings.ORGANIZER.MODEL_ENABLED` (or a workspace's
+    `organizer.model_enabled`) and fakes `src.organizer.roster.honcho_llm_call`.
+    Set by hand, not with `monkeypatch`: requesting it here would move its
+    teardown after other autouse fixtures', which some tests' cleanup depends on.
+    """
+    from src.config import settings
+
+    previous = settings.ORGANIZER.MODEL_ENABLED
+    settings.ORGANIZER.MODEL_ENABLED = False
+    yield
+    settings.ORGANIZER.MODEL_ENABLED = previous
 
 
 @pytest.fixture(autouse=True)
@@ -1283,6 +1330,7 @@ def mock_crud_collection_operations(request: pytest.FixtureRequest):
     from nanoid import generate as generate_nanoid
 
     from src import models
+    from src.utils.types import GetOrCreateResult
 
     async def mock_get_or_create_collection(
         _: AsyncSession,
@@ -1297,7 +1345,7 @@ def mock_crud_collection_operations(request: pytest.FixtureRequest):
             workspace_name=workspace_name,
         )
         mock_collection.id = generate_nanoid()
-        return mock_collection
+        return GetOrCreateResult(mock_collection, created=False)
 
     with patch(
         "src.crud.get_or_create_collection",

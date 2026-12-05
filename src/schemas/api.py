@@ -17,8 +17,10 @@ from pydantic import (
     BaseModel,
     BeforeValidator,
     ConfigDict,
+    Discriminator,
     Field,
     PrivateAttr,
+    Tag,
     field_validator,
     model_validator,
 )
@@ -28,7 +30,7 @@ from src.schemas.configuration import (
     DreamType,
     MessageConfiguration,
     SessionConfiguration,
-    SessionPeerConfig,
+    SessionPeerConfigInput,
     WorkspaceConfiguration,
 )
 from src.utils.sanitization import NulStripped, StorableOnly, strip_nul
@@ -124,7 +126,7 @@ _ScopeOption = (
 # Tenant schemas (the above-tenant provisioning surface — see routers/tenants.py)
 # ---------------------------------------------------------------------------
 
-# ai: The provisioner's only two backend deployment classes (src/models.py Tenant.tier).
+# The values the deprecated `tier` field of TenantCreate accepts.
 TenantTier = Literal["shared", "dedicated"]
 
 
@@ -152,7 +154,8 @@ class TenantCreate(BaseModel):
     vector_correlation_id: Annotated[
         str, Field(min_length=1, max_length=128, pattern=RESOURCE_NAME_PATTERN)
     ]
-    tier: TenantTier
+    # Deprecated: accepted so that existing callers keep working, and ignored.
+    tier: TenantTier | None = None
 
     @field_validator("tenant_id")
     @classmethod
@@ -183,7 +186,7 @@ class TenantUpdate(BaseModel):
     """The registry's mutable-field allowlist — everything else on the row is fixed.
 
     ``extra="forbid"`` IS the allowlist: a field not declared here is a 422, so
-    the identity fields (``tenant_id``, ``created_at``) and ``tier`` cannot be
+    the identity fields (``tenant_id``, ``created_at``) cannot be
     changed through this verb without a deliberate edit here. The two fields
     that ARE here have different mutation semantics — see the region-ai block
     below.
@@ -220,7 +223,6 @@ class TenantIdList(BaseModel):
 class Tenant(BaseModel):
     tenant_id: str
     vector_correlation_id: str | None = None
-    tier: TenantTier
     derivation_paused: bool
     created_at: datetime.datetime
 
@@ -244,6 +246,14 @@ class WorkspaceCreate(WorkspaceBase):
     metadata: _SanitizedMetadata = {}
     configuration: WorkspaceConfiguration = Field(
         default_factory=WorkspaceConfiguration
+    )
+    auto: bool = Field(
+        default=False,
+        description="Experimental. Create the workspace as an auto workspace, which"
+        + " the ingest API writes to. Only a new workspace can be made auto: asking for it on"
+        + " an existing workspace that isn't auto is a 409. It can't be turned"
+        + " off. A server with auto workspaces off (`EXPERIMENTAL_AUTO_WORKSPACES_ENABLED`)"
+        + " refuses it with a 405.",
     )
 
     model_config = ConfigDict(populate_by_name=True)  # pyright: ignore
@@ -278,10 +288,21 @@ class Workspace(WorkspaceBase):
     )
     configuration: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime.datetime
+    auto: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("auto", "auto_enabled_at"),
+        description="Whether the workspace is an auto workspace",
+    )
 
     model_config = ConfigDict(  # pyright: ignore
         from_attributes=True, populate_by_name=True
     )
+
+    @field_validator("auto", mode="before")
+    @classmethod
+    def _enabled(cls, value: object) -> bool:
+        """`auto` is a bool, or read from the row's `auto_enabled_at`."""
+        return value if isinstance(value, bool) else value is not None
 
 
 # ---------------------------------------------------------------------------
@@ -523,6 +544,728 @@ class MessageUploadCreate(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Ingest schemas
+# ---------------------------------------------------------------------------
+
+# An external identifier is a lookup key, so a value that can't be stored is
+# refused (422) rather than stripped into a different key.
+_ExternalId = Annotated[str, StorableOnly, Field(min_length=1, max_length=512)]
+_DisplayName = Annotated[str, NulStripped, Field(min_length=1, max_length=512)]
+_EMAIL = re.compile(r"[^@\s]+@[^@\s]+")
+# NUL and lone surrogates: what Postgres can't store in text.
+_UNSTORABLE_TEXT = re.compile("[\x00\ud800-\udfff]")
+
+
+def _email_or_none(value: Any) -> str | None:
+    """An email address, trimmed; anything that isn't one is ignored, not refused.
+
+    A placeholder ("N/A", blank) would make unrelated accounts match, and a
+    value Postgres can't store would fail the whole batch, so both become
+    None. An ignored value is never stored or echoed back.
+    """
+    if not isinstance(value, str):
+        return None
+    address = value.strip()
+    if (
+        len(address) > 320
+        or not _EMAIL.fullmatch(address)
+        or _UNSTORABLE_TEXT.search(address)
+    ):
+        return None
+    return address
+
+
+_Email = Annotated[str | None, BeforeValidator(_email_or_none)]
+
+
+class IngestParticipant(BaseModel):
+    """A person on a record. The `id` is what connects them across records."""
+
+    id: _ExternalId | None = Field(
+        default=None, description="The person's ID in the source, if it has one"
+    )
+    name: _DisplayName = Field(..., description="The person's display name")
+    handle: _DisplayName | None = Field(
+        default=None,
+        description="The account's username in the source, unique there: a GitHub"
+        + " login, a Discord username. Used only to suggest which accounts are one"
+        + " person.",
+    )
+    aliases: list[_DisplayName] = Field(
+        default_factory=list,
+        max_length=10,
+        description="Other names the account goes by, such as a profile name or a"
+        + " server nickname. Used only to suggest which accounts are one person.",
+    )
+    email: _Email = Field(
+        default=None,
+        description="The account's email address. Ingest keeps only a digest of it,"
+        + " scoped to the workspace, to suggest which accounts are one person; the"
+        + " address itself is not stored. The digest isn't keyed with a secret, so"
+        + " someone who can read it can check a guessed address against it. A value"
+        + " that isn't an address is ignored.",
+    )
+    bot: bool = Field(
+        default=False,
+        description="The source marks this account as a bot or an integration. "
+        + "Ingest creates its peer with `observe_me` off, so nothing is derived "
+        + "about it; its messages are still stored and read as context.",
+    )
+
+
+class IngestContainer(BaseModel):
+    """Where a record lives in its source: a channel, a thread, a repository."""
+
+    id: _ExternalId = Field(..., description="The container's ID in the source")
+    name: _DisplayName | None = Field(
+        default=None, description="The container's display name"
+    )
+    parent_id: _ExternalId | None = Field(
+        default=None, description="The parent container's ID, e.g. a thread's channel"
+    )
+
+
+class IngestRecordCreate(BaseModel):
+    """One source record to ingest, or a newer version of one already ingested."""
+
+    op: Literal["upsert"] = Field(
+        default="upsert",
+        description="`upsert`, the default: ingest the record, or replace it with"
+        + " a newer version (a later `revised_at`) during the dry run",
+    )
+    source: str = Field(
+        ...,
+        max_length=64,
+        pattern=RESOURCE_NAME_PATTERN,
+        description="The source type, e.g. `discord`",
+    )
+    source_instance: str = Field(
+        ...,
+        max_length=128,
+        pattern=RESOURCE_NAME_PATTERN,
+        description="The server, team or account inside the source",
+    )
+    source_id: _ExternalId | None = Field(
+        default=None,
+        description="The record's ID in that instance. Without it, the record is"
+        + " identified by a hash of its content, so only identical content dedups;"
+        + " sources whose records can change must send it.",
+    )
+    revised_at: datetime.datetime | None = Field(
+        default=None, description="When the source last changed this record"
+    )
+    created_at: datetime.datetime = Field(..., description="The source's timestamp")
+    container: IngestContainer | None = Field(
+        default=None, description="Where the record lives; omit for a standalone record"
+    )
+    author: IngestParticipant | None = Field(
+        default=None, description="Who wrote it; omit when there is no single author"
+    )
+    participants: list[IngestParticipant] = Field(default_factory=list, max_length=100)
+    content: Annotated[str, Field(max_length=settings.MAX_MESSAGE_SIZE)]
+    metadata: _SanitizedMetadata | None = None
+    configuration: MessageConfiguration | None = None
+    session_id: (
+        Annotated[
+            str,
+            # Before the validator, so the pattern is in the published schema.
+            Field(min_length=1, max_length=512, pattern=RESOURCE_NAME_PATTERN),
+            StorableOnly,
+        ]
+        | None
+    ) = Field(
+        default=None,
+        description="An explicit session, used instead of mapping the container",
+    )
+    peer_id: _ExternalId | None = Field(
+        default=None,
+        description="An explicit author peer, used instead of mapping the author",
+    )
+
+    _encoded_content: list[int] = PrivateAttr(default=[])
+
+    @field_validator("content", mode="after")
+    @classmethod
+    def sanitize_content(cls, v: str) -> str:
+        return strip_nul(v)
+
+    @property
+    def encoded_content(self) -> list[int]:
+        return self._encoded_content
+
+    @model_validator(mode="after")
+    def encode_content(self) -> Self:
+        encoding = tiktoken.get_encoding("o200k_base")
+        self._encoded_content = encoding.encode(self.content, disallowed_special=())
+        return self
+
+
+class IngestRecordDelete(BaseModel):
+    """A record the source deleted.
+
+    During the workspace's dry run its message is removed and a tombstone kept,
+    so the record never comes back; a delete for a record not seen yet leaves a
+    tombstone too. After the dry run it's refused. A delete is final: a later
+    version of the record is refused.
+    """
+
+    op: Literal["delete"]
+    source: str = Field(
+        ...,
+        max_length=64,
+        pattern=RESOURCE_NAME_PATTERN,
+        description="The source type, e.g. `discord`",
+    )
+    source_instance: str = Field(
+        ...,
+        max_length=128,
+        pattern=RESOURCE_NAME_PATTERN,
+        description="The server, team or account inside the source",
+    )
+    source_id: _ExternalId = Field(
+        ..., description="The deleted record's ID in that instance"
+    )
+    revised_at: datetime.datetime | None = Field(
+        default=None,
+        description="When the source deleted it. A delete older than the stored"
+        + " version changes nothing",
+    )
+
+
+def _record_op(value: Any) -> str:
+    """Which form a record takes: `op`, which an upsert may leave out."""
+    if isinstance(value, dict):
+        return cast(dict[str, Any], value).get("op", "upsert")
+    return getattr(value, "op", "upsert")
+
+
+IngestRecordItem = Annotated[
+    Annotated[IngestRecordCreate, Tag("upsert")]
+    | Annotated[IngestRecordDelete, Tag("delete")],
+    Discriminator(_record_op),
+]
+
+
+class IngestBatch(BaseModel):
+    """A batch of source records for one workspace."""
+
+    derive: Literal["now", "later", "auto"] = Field(
+        default="now",
+        description="`now` queues derivation, which ends the workspace's dry run."
+        + " `later` stores the records without queuing derivation; POST"
+        + " /ingest/derive queues them. `auto` is `later` during the dry run and"
+        + " `now` after it, for a connector following a source live",
+    )
+    records: list[IngestRecordItem] = Field(..., min_length=1, max_length=100)
+
+
+IngestOutcome = Literal["created", "updated", "deleted", "duplicate", "rejected"]
+IngestDerivation = Literal["pending", "queued", "deferred", "deleted"]
+IngestRejectionReason = Literal[
+    "stale_revision",
+    # Never sent; in the type so clients that match on it still validate.
+    "edit_not_supported",
+    "edited_after_derivation",
+    "deleted",
+    "superseded",
+    "content_conflict",
+    "session_inactive",
+    "observers_limit",
+    "name_conflict",
+]
+
+
+class IngestRecordResult(BaseModel):
+    """What happened to one record of the batch."""
+
+    index: int = Field(..., description="The record's position in the request")
+    outcome: IngestOutcome
+    reason: IngestRejectionReason | None = Field(
+        default=None, description="Why a record was rejected"
+    )
+    record_id: str | None = None
+    message_id: str | None = None
+    session_id: str | None = None
+    peer_id: str | None = None
+    derivation: IngestDerivation | None = None
+
+
+class IngestResponse(BaseModel):
+    """One outcome per record, in request order."""
+
+    records: list[IngestRecordResult]
+    receipt: str | None = Field(
+        default=None, description="Reserved for a consistency token"
+    )
+
+
+class IngestRecordCounts(BaseModel):
+    """The workspace's ingested records by derivation state."""
+
+    deferred: int = Field(
+        ..., description="Stored, waiting for POST /ingest/derive to release them"
+    )
+    pending: int = Field(..., description="Released, about to be queued")
+    queued: int = Field(..., description="Queued for derivation, or derived")
+    deleted: int = Field(
+        default=0,
+        description="Tombstones: records the source deleted, kept so they don't"
+        + " come back",
+    )
+
+
+class IngestSuggestionStageCounts(BaseModel):
+    """Open suggestions one stage made, by confidence."""
+
+    high: int = 0
+    low: int = 0
+
+
+class IngestSuggestionCounts(BaseModel):
+    """The workspace's open suggestions by kind and stage, and whether a refresh is under way."""
+
+    rules: IngestSuggestionStageCounts = Field(
+        default_factory=IngestSuggestionStageCounts,
+        description="Accounts that look like one person, by the identity rules",
+    )
+    model: IngestSuggestionStageCounts = Field(
+        default_factory=IngestSuggestionStageCounts,
+        description="Accounts that look like one person, by a model: the roster"
+        + " stage, or at the `high` level the per-pair judge",
+    )
+    bots: IngestSuggestionStageCounts = Field(
+        default_factory=IngestSuggestionStageCounts,
+        description="Accounts that look like bots their source didn't flag",
+    )
+    noisy_sessions: IngestSuggestionStageCounts = Field(
+        default_factory=IngestSuggestionStageCounts,
+        description="Sessions whose records come mostly from bots",
+    )
+    refreshing: bool = False
+
+
+class IngestSyncSource(BaseModel):
+    """How a connector following one source is doing."""
+
+    source: str
+    source_instance: str
+    last_synced_at: datetime.datetime = Field(
+        ..., description="When the connector last saved its position"
+    )
+    last_record_at: datetime.datetime | None = Field(
+        default=None,
+        description="The source time of the newest record the connector has sent",
+    )
+    error: str | None = Field(
+        default=None, description="The connector's last error; null once it's fine"
+    )
+
+
+class IngestStatus(BaseModel):
+    """What the workspace's imports produced, for review before deriving."""
+
+    records: IngestRecordCounts
+    deferred_tokens: int = Field(
+        ..., description="Tokens in the messages of deferred records"
+    )
+    people: int = Field(..., description="Peers created for imported accounts")
+    people_not_modeled: int = Field(
+        ...,
+        description="Of those, peers with `observe_me` off: nothing is derived"
+        + " about them",
+    )
+    sessions: int = Field(..., description="Sessions created for imported containers")
+    sessions_not_modeled: int = Field(
+        ...,
+        description="Of those, sessions whose reasoning is off (their own"
+        + " setting, else the workspace's)",
+    )
+    sessions_being_deleted: int = Field(
+        default=0,
+        description="Sessions a reset marked for deletion that still hold imported"
+        + " records; 0 once the deletion has finished",
+    )
+    suggestions: IngestSuggestionCounts = Field(
+        default_factory=IngestSuggestionCounts,
+        description="Open suggested links between accounts, by stage and confidence",
+    )
+    sources: list[IngestSyncSource] = Field(
+        default_factory=list,
+        description="The sources connectors follow, with each one's last sync",
+    )
+
+
+class IngestAccount(BaseModel):
+    """One source account mapped to a peer."""
+
+    source: str
+    source_instance: str
+    id: str | None = Field(
+        default=None, description="The account's ID in the source, when it has one"
+    )
+    display_name: str | None = Field(
+        default=None, description="The newest name the source gave for the account"
+    )
+
+
+class IngestPerson(BaseModel):
+    """A peer created for imported accounts."""
+
+    peer_id: str
+    display_name: str | None = Field(
+        default=None, description="The first account's display name"
+    )
+    accounts: list[IngestAccount]
+    messages: int = Field(..., description="Records its accounts wrote")
+    modeled: bool = Field(
+        ..., description="False when `observe_me` is off: nothing is derived about it"
+    )
+
+    model_config = ConfigDict(from_attributes=True)  # pyright: ignore
+
+
+class IngestSessionSummary(BaseModel):
+    """A session created for an imported container."""
+
+    session_id: str
+    display_name: str | None = Field(
+        default=None, description="The container's display name in the source"
+    )
+    source: str
+    source_instance: str
+    messages: int = Field(..., description="Records in the session")
+    modeled: bool = Field(
+        ...,
+        description="False when reasoning is off for the session (its own setting,"
+        + " else the workspace's): only summaries are made",
+    )
+
+    model_config = ConfigDict(from_attributes=True)  # pyright: ignore
+
+
+class IngestLink(BaseModel):
+    """People to link into one: the first is kept."""
+
+    peers: list[
+        Annotated[
+            str, Field(min_length=1, max_length=512, pattern=RESOURCE_NAME_PATTERN)
+        ]
+    ] = Field(
+        ...,
+        min_length=2,
+        max_length=20,
+        description="Peer IDs. Every account of the others maps to the first from the"
+        + " next import on",
+    )
+
+
+class IngestLinkResult(BaseModel):
+    """The kept person and every account that now maps to it."""
+
+    peer_id: str
+    merged: list[str] = Field(..., description="The people linked into it")
+    accounts: list[IngestAccount]
+    moved_records: int = Field(
+        default=0,
+        description="Stored records that now have the kept person as author:"
+        + " during the dry run, a link moves the merged people's records instead"
+        + " of waiting for the next import",
+    )
+    sessions: list[str] = Field(
+        default_factory=list,
+        description="Sessions whose members changed: the kept person took the"
+        + " merged people's places",
+    )
+
+
+class IngestAccountRef(BaseModel):
+    """One source account, by its ID in the source."""
+
+    source: str = Field(..., min_length=1, max_length=64)
+    source_instance: str = Field(..., min_length=1, max_length=128)
+    id: _ExternalId
+
+
+class IngestUnlink(BaseModel):
+    """An account to take back out of the person it was linked into."""
+
+    peer: str = Field(
+        ..., min_length=1, max_length=512, description="The person it was linked into"
+    )
+    account: IngestAccountRef
+
+
+class IngestUnlinkResult(BaseModel):
+    """The person the account maps to again."""
+
+    peer_id: str
+    account: IngestAccount
+    moved_records: int = Field(
+        default=0,
+        description="Stored records that went back to the account's person:"
+        + " during the dry run, an unlink moves them instead of waiting for the"
+        + " next import",
+    )
+    sessions: list[str] = Field(
+        default_factory=list,
+        description="Sessions whose members changed",
+    )
+
+
+class IngestSuggestionAccount(BaseModel):
+    """One account of a suggestion, as it was when the suggestion was made."""
+
+    source: str
+    source_instance: str
+    id: str | None = Field(
+        default=None, description="The account's ID in the source, when it has one"
+    )
+    display_name: str | None = None
+    handle: str | None = Field(
+        default=None, description="Its username in the source, when the source sent one"
+    )
+    peer_id: str | None = Field(
+        default=None, description="The person it maps to now; null if it's gone"
+    )
+    records: int = Field(
+        ..., description="Records it had written when the suggestion was made"
+    )
+
+
+class IngestSuggestionEvidence(BaseModel):
+    """One reason for a suggestion."""
+
+    signal: Literal[
+        "email",
+        "names",
+        "shared_work",
+        "self_reference",
+        "conflict",
+        "model",
+        "bot_name",
+        "templated",
+        "schedule",
+        "never_replies",
+        "mostly_bots",
+    ]
+    level: Literal["strong", "medium", "weak"]
+    detail: str
+
+
+class IngestSuggestionSession(BaseModel):
+    """The session of a `noisy_session` suggestion, as it was when the suggestion was made."""
+
+    session_id: str
+    display_name: str | None = None
+    source: str | None = None
+    source_instance: str | None = None
+    records: int = Field(
+        ..., description="Records it held when the suggestion was made"
+    )
+
+
+class IngestSuggestion(BaseModel):
+    """Something the organizer noticed about an import, and why.
+
+    During the dry run the organizer applies a `same_person` suggestion it is
+    confident about (`applied`), unless the workspace turns that off; anything
+    else waits for a person.
+    """
+
+    id: str
+    kind: Literal["same_person", "bot", "noisy_session"] = Field(
+        ...,
+        description="`same_person`: two accounts that look like one person."
+        + " `bot`: an account that looks like a bot its source didn't flag."
+        + " `noisy_session`: a session whose records come mostly from bots",
+    )
+    stage: Literal["rules", "model"] = Field(
+        ...,
+        description="What made it: `rules`, the identity rules, or `model`, a model"
+        + " judging a pair the rules left at `low`. With `confidence`, it names a"
+        + " group of suggestions, such as `rules:high` or `model:high`",
+    )
+    confidence: Literal["high", "low"] = Field(
+        ...,
+        description="`high`: evidence to accept at a glance. `low`: needs a closer"
+        + " look",
+    )
+    score: float = Field(..., description="Orders suggestions; higher is stronger")
+    status: Literal["open", "applied", "accepted", "dismissed"] = Field(
+        ...,
+        description="`open`: waiting. `applied`: the organizer linked the accounts"
+        + " and no person has confirmed it; accepting confirms it, undoing takes"
+        + " it back. `accepted`: a person did. `dismissed`: a person said no, and"
+        + " the organizer won't apply it",
+    )
+    linked: bool = Field(
+        ...,
+        description="For `same_person`: the two accounts map to one person now,"
+        + " however it happened",
+    )
+    excluded: bool = Field(
+        default=False,
+        description="For `bot`: the account's person isn't modeled now. For"
+        + " `noisy_session`: the session isn't reasoned about now",
+    )
+    keeps: str | None = Field(
+        default=None,
+        description="For `same_person`: the person accepting it keeps, whose name"
+        + " and configuration stay (unless `keep` names the other): a peer a link"
+        + " can't merge away, else the account with the most complete name, then"
+        + " the one with more records. Null when accepting links nothing:"
+        + " dismissed, an account is gone, or they're one person already",
+    )
+    accounts: list[IngestSuggestionAccount] = Field(
+        ...,
+        description="The two accounts of `same_person`, or the one account of `bot`",
+    )
+    session: IngestSuggestionSession | None = Field(
+        default=None, description="The session of `noisy_session`"
+    )
+    evidence: list[IngestSuggestionEvidence]
+    refreshed_at: datetime.datetime = Field(
+        ..., description="When a refresh last made it"
+    )
+
+
+class IngestSuggestionAccept(BaseModel):
+    """Which person to keep when accepting a `same_person` suggestion."""
+
+    keep: str | None = Field(
+        default=None,
+        max_length=512,
+        description="For `same_person` only: the peer to keep. By default the"
+        + " suggestion's `keeps`",
+    )
+
+
+class IngestSuggestionAccepted(BaseModel):
+    """The accepted suggestion and the link it made.
+
+    `link` is null for a pair already on one person, and for bot and
+    noisy-session suggestions, which link no one.
+    """
+
+    suggestion: IngestSuggestion
+    link: IngestLinkResult | None
+
+
+class IngestDecision(BaseModel):
+    """One decision about who is who, from the workspace's decision log."""
+
+    id: str
+    suggestion_id: str | None = Field(
+        default=None,
+        description="The suggestion decided, or null for a direct link or unlink",
+    )
+    kind: Literal["same_person", "bot", "noisy_session"]
+    action: Literal["applied", "accepted", "dismissed", "undone", "linked", "unlinked"]
+    actor: Literal["organizer", "person"] = Field(
+        ..., description="Who decided: the organizer, or a person through the API"
+    )
+    peer_id: str | None = Field(
+        default=None,
+        description="For a link, the person kept; for an unlink or an undo, the"
+        + " person kept before",
+    )
+    merged: list[str] = Field(
+        default_factory=list,
+        description="For a link, the people merged into `peer_id`; for an unlink or"
+        + " an undo, the people given their accounts back",
+    )
+    accounts: list[IngestSuggestionAccount] = Field(
+        ..., description="The accounts it was about, as they were when decided"
+    )
+    confidence: Literal["high", "low"] | None = None
+    score: float | None = None
+    stage: Literal["rules", "model"] | None = None
+    evidence: list[IngestSuggestionEvidence] = Field(
+        default_factory=list, description="Why, as the suggestion said when decided"
+    )
+    organizer_tokens: int = Field(
+        default=0, description="Model tokens the suggestion cost, 0 for rules"
+    )
+    moved_records: int = Field(
+        default=0, description="Stored records whose author it changed"
+    )
+    created_at: datetime.datetime
+
+
+class IngestSuggestionUndone(BaseModel):
+    """The undone suggestion, now dismissed, and the accounts given back."""
+
+    suggestion: IngestSuggestion
+    unlinked: list[IngestUnlinkResult]
+
+
+class IngestSyncState(IngestSyncSource):
+    """Where a connector following one source has got to: its position and health."""
+
+    position: dict[str, Any] = Field(
+        ..., description="The connector's own cursor, as it saved it"
+    )
+    revision: str = Field(
+        ...,
+        description="Changes on every save: pass it back to save only if nothing"
+        + " else has saved since",
+    )
+
+
+class IngestSyncStateSave(BaseModel):
+    """A connector's position and health, to save."""
+
+    position: dict[str, Any] = Field(
+        ..., description="The connector's own cursor; Honcho stores it as is"
+    )
+    revision: str | None = Field(
+        default=None,
+        max_length=64,
+        description="The revision the connector read. When given, the save is"
+        + " refused (409) if the state has changed or been forgotten since",
+    )
+    last_record_at: datetime.datetime | None = Field(
+        default=None,
+        description="The source time of the newest record sent; kept when omitted",
+    )
+    error: str | None = Field(
+        default=None, max_length=2000, description="The connector's last error"
+    )
+
+
+class IngestSyncForgotten(BaseModel):
+    """Whether there was a state to forget."""
+
+    forgotten: bool
+
+
+class IngestSuggestionsRefresh(BaseModel):
+    """Whether a refresh was queued; one already waiting covers this request."""
+
+    queued: bool
+
+
+class IngestResetResponse(BaseModel):
+    """The imported sessions whose deletion was started."""
+
+    sessions: list[str]
+
+
+class IngestDeriveResponse(BaseModel):
+    """What one derive call released. Call again until `remaining` is 0."""
+
+    pending: int = Field(
+        ...,
+        description="Deferred records this call released for derivation. They are"
+        + " queued before the response, or shortly after by a background sweep"
+        + " when their session was busy.",
+    )
+    remaining: int = Field(
+        ..., description="Records in the workspace still deferred after this call"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Session schemas
 # ---------------------------------------------------------------------------
 
@@ -537,7 +1280,9 @@ class SessionCreate(SessionBase):
         Field(alias="id", min_length=1, max_length=512, pattern=RESOURCE_NAME_PATTERN),
     ]
     metadata: _SanitizedMetadata | None = None
-    peer_names: dict[str, SessionPeerConfig] | None = Field(default=None, alias="peers")
+    peer_names: dict[str, SessionPeerConfigInput] | None = Field(
+        default=None, alias="peers"
+    )
     configuration: SessionConfiguration | None = None
     scopes: list[str] | None = Field(
         default=None,
@@ -1251,6 +1996,17 @@ class ErrorResponse(BaseModel):
     detail: str = Field(description="What went wrong")
 
 
+class ExperimentalFeature(BaseModel):
+    """An experimental feature this server knows about, and whether it is on."""
+
+    name: str = Field(description="The feature's name, such as `auto_workspaces`")
+    description: str = Field(description="What the feature is")
+    enabled: bool = Field(
+        description="Whether this server has it on. Its switch is"
+        + " `EXPERIMENTAL_<NAME>_ENABLED`, with the name in capitals."
+    )
+
+
 class QueueStatus(BaseModel):
     """Aggregated processing queue status.
 
@@ -1292,9 +2048,10 @@ class ScheduleDreamRequest(BaseModel):
     rebuild: bool = Field(
         False,
         description=(
-            "card_refresh dreams only: rebuild the peer card solely from "
-            "observations currently in the collection, without injecting the "
-            "existing card (use after removals)"
+            "card_refresh dreams only: rebuild the peer card from the current "
+            "conclusions, without injecting the existing card (use after "
+            "removals). Session summaries only point at candidates; an entry "
+            "is kept only when a current conclusion supports it."
         ),
     )
 
@@ -1308,8 +2065,34 @@ class WebhookEndpointBase(BaseModel):
     pass
 
 
+# Event types an endpoint can subscribe to: every WebhookEventType except
+# test.event, which the test route sends to every endpoint so it can check any of
+# them. tests/webhooks/test_webhook_delivery.py::
+# test_subscribable_event_types_are_every_type_but_test keeps the two in step.
+WebhookSubscribableEventType = Literal["queue.empty"]
+
+
 class WebhookEndpointCreate(WebhookEndpointBase):
     url: str
+    event_types: list[WebhookSubscribableEventType] | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Event types this endpoint receives. Omit or send null to receive "
+            "every event type. Registering a URL that already exists with this "
+            "field set replaces its event types; null resets it to every type, "
+            "and omitting the field leaves it unchanged. `test.event` reaches "
+            "every endpoint."
+        ),
+    )
+
+    @field_validator("event_types")
+    @classmethod
+    def dedupe_event_types(
+        cls, v: list[WebhookSubscribableEventType] | None
+    ) -> list[WebhookSubscribableEventType] | None:
+        """Drop repeated event types, keeping the first occurrence's order."""
+        return None if v is None else list(dict.fromkeys(v))
 
     @field_validator("url")
     @classmethod
@@ -1346,6 +2129,10 @@ class WebhookEndpoint(WebhookEndpointBase):
     id: str
     workspace_name: str | None = Field(serialization_alias="workspace_id")
     url: str
+    event_types: list[str] | None = Field(
+        default=None,
+        description="Event types this endpoint receives; null receives every type.",
+    )
     created_at: datetime.datetime
 
     model_config = ConfigDict(from_attributes=True, populate_by_name=True)  # pyright: ignore
@@ -1367,6 +2154,14 @@ class DreamRunList(BaseModel):
     observer_id: Annotated[str, StorableOnly] | None = Field(
         default=None,
         description="Only runs from this observer's perspective. Combine with `observed_id` for one representation.",
+    )
+    filters: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            'Filter object, e.g. `{"started_at": {"gte": "2026-01-01"}}`.'
+            " Filterable fields: `started_at`, `finished_at`, `observer_id`,"
+            " `observed_id`. Combined with the top-level peer filters by AND."
+        ),
     )
 
 
@@ -1406,8 +2201,10 @@ class DreamRun(BaseModel):
     pruned_at: datetime.datetime | None = Field(
         default=None,
         description=(
-            "When retention first deleted some of this run's changes. Past the"
-            " retention window a run keeps only the created conclusions that still"
+            "When retention first deleted some of this run's changes. Null unless"
+            " a retention window (`DREAM_HISTORY_RETENTION_DAYS`, unset by"
+            " default) pruned the run, which can predate the current setting."
+            " Past the window a run keeps only the created conclusions that still"
             " exist; `removed` and `peer_card` are gone. The counts stay as the"
             " dream recorded them."
         ),
@@ -1429,7 +2226,7 @@ class DreamConclusionRef(BaseModel):
             "`current`: still in the representation. `removed`: a later dream"
             " removed it; `removed_in_run` names that dream. `unavailable`: it was"
             " deleted (through the API, with its session, or by the deriver), or"
-            " the dream that removed it is past the retention window."
+            " the dream that removed it is past the server's retention window."
         )
     )
     removed_in_run: str | None = None

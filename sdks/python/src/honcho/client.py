@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import datetime
 import asyncio
 import logging
 import os
 import weakref
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from typing import Any, Literal
 
 import httpx
@@ -16,6 +17,24 @@ from .aio import HonchoAio
 from .api_types import (
     DreamRunDetailResponse,
     DreamRunResponse,
+    ExperimentalFeature,
+    IngestDecision,
+    IngestDeriveResponse,
+    IngestLinkResponse,
+    IngestSuggestion,
+    IngestSuggestionAccepted,
+    IngestSuggestionUndone,
+    IngestPerson,
+    IngestRecord,
+    IngestRecordDelete,
+    IngestRecordResult,
+    IngestResetResponse,
+    IngestResponse,
+    IngestSession,
+    IngestStatusResponse,
+    IngestSyncSource,
+    IngestSyncState,
+    IngestUnlinkResponse,
     MessageResponse,
     PeerConfig,
     PeerResponse,
@@ -30,9 +49,11 @@ from .api_types import (
 from .base import PeerBase, ScopeBase, SessionBase
 from .conclusions import WorkspaceConclusions
 from .http import AsyncHonchoHTTPClient, HonchoHTTPClient, routes
+from .http.exceptions import NotFoundError
+from .ingest import ingest_batches, offset_results
 from .message import Message
 from .mixins import MetadataConfigMixin
-from .pagination import SyncPage
+from .pagination import SyncPage, cursor_query
 from .peer import Peer, parse_chat_response, serialize_response_format
 from .scope import Scope
 from .session import Session
@@ -80,6 +101,7 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
     _metadata: dict[str, object] | None = PrivateAttr(default=None)
     _configuration: WorkspaceConfiguration | None = PrivateAttr(default=None)
     _uid: str | None = PrivateAttr(default=None)
+    _auto: bool = PrivateAttr(default=False)
     _http: HonchoHTTPClient = PrivateAttr()
     # An async client injected directly (the test fixtures do this); there is no
     # public parameter for it. Used as is, never replaced.
@@ -135,7 +157,18 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
 
     def _get_fetch_body(self) -> dict[str, Any]:
         """Return the request body used to fetch this workspace."""
-        return {"id": self.workspace_id}
+        return self._workspace_body()
+
+    def _workspace_body(self) -> dict[str, Any]:
+        """The get-or-create body for this client's workspace.
+
+        A client made with ``auto=True`` asks for an auto workspace, so the
+        workspace it creates is one the ingest API can write to.
+        """
+        body: dict[str, Any] = {"id": self.workspace_id}
+        if self._auto:
+            body["auto"] = True
+        return body
 
     def _parse_response(
         self, data: dict[str, Any]
@@ -262,6 +295,10 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         http_client: httpx.Client | None = Field(
             None, description="Custom HTTP client"
         ),
+        auto: bool = Field(
+            False,
+            description="Create the workspace as an auto workspace (experimental)",
+        ),
     ) -> None:
         """
         Initialize the Honcho client.
@@ -290,6 +327,13 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
                 Optional custom default query parameters for the HTTP client.
             http_client:
                 Optional custom httpx client.
+            auto:
+                Create the workspace as an auto workspace, which ``ingest``
+                writes to. Experimental, like ingest: it may change or stop
+                working without notice. Only a new workspace can be made
+                auto: on an existing workspace that isn't auto, the first call
+                that creates the workspace raises ``ConflictError``. An
+                existing auto workspace works with or without it.
         """
         # Resolve workspace_id before calling super().__init__
         resolved_workspace_id = workspace_id or os.getenv(
@@ -297,6 +341,7 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         )
 
         super().__init__(workspace_id=resolved_workspace_id)
+        self._auto = auto
 
         # Resolve API key
         resolved_api_key = api_key or os.getenv("HONCHO_API_KEY")
@@ -345,7 +390,7 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         """
         if self._workspace_ensured:
             return
-        data = self._http.post(routes.workspaces(), body={"id": self.workspace_id})
+        data = self._http.post(routes.workspaces(), body=self._workspace_body())
         self._uid = WorkspaceResponse.model_validate(data).uid
         self._workspace_ensured = True
 
@@ -359,7 +404,7 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         if self._workspace_ensured:
             return
         data = await self._async_http_client.post(
-            routes.workspaces(), body={"id": self.workspace_id}
+            routes.workspaces(), body=self._workspace_body()
         )
         self._uid = WorkspaceResponse.model_validate(data).uid
         self._workspace_ensured = True
@@ -463,9 +508,19 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
                 body={"filters": filters} if filters else None,
                 query=next_query,
             )
-            return SyncPage(next_data, PeerResponse, transform, fetch_next)
+            return SyncPage(
+                next_data, PeerResponse, transform, fetch_next, fetch_cursor
+            )
 
-        return SyncPage(data, PeerResponse, transform, fetch_next)
+        def fetch_cursor(cursor: str) -> dict[str, Any]:
+            """Read on from `cursor` in cursor mode with the same filters and ordering."""
+            return self._http.post(
+                routes.peers_list(self.workspace_id),
+                body={"filters": filters} if filters else None,
+                query=cursor_query(query, cursor),
+            )
+
+        return SyncPage(data, PeerResponse, transform, fetch_next, fetch_cursor)
 
     @validate_call
     def session(
@@ -614,9 +669,19 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
                 body=body or None,
                 query=next_query,
             )
-            return SyncPage(next_data, SessionResponse, transform, fetch_next)
+            return SyncPage(
+                next_data, SessionResponse, transform, fetch_next, fetch_cursor
+            )
 
-        return SyncPage(data, SessionResponse, transform, fetch_next)
+        def fetch_cursor(cursor: str) -> dict[str, Any]:
+            """Read on from `cursor` in cursor mode with the same filters and ordering."""
+            return self._http.post(
+                routes.sessions_list(self.workspace_id),
+                body=body or None,
+                query=cursor_query(query, cursor),
+            )
+
+        return SyncPage(data, SessionResponse, transform, fetch_next, fetch_cursor)
 
     @validate_call
     def scope(
@@ -729,9 +794,13 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         """
         self._ensure_workspace()
 
-        def fetch(next_page: int) -> dict[str, Any]:
+        def fetch(next_page: int | None, cursor: str | None = None) -> dict[str, Any]:
             """Fetch one page of scopes with the caller's filters and options."""
-            query: dict[str, Any] = {"page": next_page, "size": size}
+            query: dict[str, Any] = {"size": size}
+            if cursor is None:
+                query["page"] = next_page
+            else:
+                query["cursor"] = cursor
             if reverse:
                 query["reverse"] = "true"
             if include_session_count:
@@ -741,6 +810,9 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
                 body={"filters": filters} if filters else None,
                 query=query,
             )
+
+        def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return fetch(None, cursor)
 
         def transform(scope: ScopeResponse) -> Scope:
             """Convert a scope API response into a Scope SDK object."""
@@ -753,9 +825,11 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
             )
 
         def fetch_next(next_page: int) -> SyncPage[ScopeResponse, Scope]:
-            return SyncPage(fetch(next_page), ScopeResponse, transform, fetch_next)
+            return SyncPage(
+                fetch(next_page), ScopeResponse, transform, fetch_next, fetch_cursor
+            )
 
-        return SyncPage(fetch(page), ScopeResponse, transform, fetch_next)
+        return SyncPage(fetch(page), ScopeResponse, transform, fetch_next, fetch_cursor)
 
     def workspaces(
         self,
@@ -804,9 +878,19 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
                 body={"filters": filters} if filters else None,
                 query=next_query,
             )
-            return SyncPage(next_data, WorkspaceResponse, transform, fetch_next)
+            return SyncPage(
+                next_data, WorkspaceResponse, transform, fetch_next, fetch_cursor
+            )
 
-        return SyncPage(data, WorkspaceResponse, transform, fetch_next)
+        def fetch_cursor(cursor: str) -> dict[str, Any]:
+            """Read on from `cursor` in cursor mode with the same filters and ordering."""
+            return self._http.post(
+                routes.workspaces_list(),
+                body={"filters": filters} if filters else None,
+                query=cursor_query(query, cursor),
+            )
+
+        return SyncPage(data, WorkspaceResponse, transform, fetch_next, fetch_cursor)
 
     @validate_call
     def delete_workspace(
@@ -981,6 +1065,19 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
             for item in data
         ]
 
+    def experimental_features(self) -> list[ExperimentalFeature]:
+        """
+        List the server's experimental features and which are on.
+
+        A feature that is off answers its routes with 405. Needs no workspace.
+
+        Returns:
+            Every experimental feature the server knows about, each with
+            whether it is on
+        """
+        data = self._http.get(routes.experimental())
+        return [ExperimentalFeature.model_validate(f) for f in data]
+
     @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
     def queue_status(
         self,
@@ -1014,6 +1111,447 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
             query=query if query else None,
         )
         return QueueStatusResponse.model_validate(data)
+
+    def ingest(
+        self,
+        records: Iterable[IngestRecord | IngestRecordDelete | Mapping[str, Any]],
+        *,
+        derive: Literal["now", "later", "auto"] = "now",
+    ) -> IngestResponse:
+        """
+        Ingest source records into this auto workspace.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Honcho turns each record into a message, picking its session and peers
+        from the record's source context, and deduplicates on the record's
+        source identity, so sending the same records again is safe. Records
+        are sent 100 per request; an iterator is read one batch at a time.
+
+        The workspace must be an auto workspace. A client made with
+        ``auto=True`` creates it on first use; otherwise it must already exist
+        (``NotFoundError``) and be auto (``ConflictError``).
+
+        Args:
+            records: ``IngestRecord`` and ``IngestRecordDelete`` objects, or
+                dicts with the same fields (``"op": "delete"`` for a delete).
+            derive: ``"now"`` queues derivation as records arrive, which ends
+                the workspace's dry run; ``"later"`` stores them without
+                deriving until ``ingest_derive()``; ``"auto"`` is ``"later"``
+                during the dry run and ``"now"`` after it, for a connector
+                following a source live.
+
+        Returns:
+            One result per record, with ``index`` counted across all batches.
+            If a request fails, the batches before it are already stored;
+            sending all the records again is safe.
+        """
+        if self._auto:
+            self._ensure_workspace()
+        results: list[IngestRecordResult] = []
+        for offset, batch in ingest_batches(records):
+            data = self._http.post(
+                routes.workspace_ingest(self.workspace_id),
+                body={"derive": derive, "records": batch},
+            )
+            results.extend(offset_results(data, offset))
+        return IngestResponse(records=results)
+
+    def ingest_derive(self) -> IngestDeriveResponse:
+        """
+        Derive the records ingested with ``derive="later"``.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Releases deferred records in batches until none remain, or until a
+        call releases nothing (records still arriving with ``derive="later"``
+        are left for the next call).
+
+        Returns:
+            ``pending``: records released by this call, in total;
+            ``remaining``: records still deferred afterwards.
+        """
+        released = 0
+        while True:
+            step = IngestDeriveResponse.model_validate(
+                self._http.post(routes.workspace_ingest_derive(self.workspace_id))
+            )
+            released += step.pending
+            if step.remaining == 0 or step.pending == 0:
+                return IngestDeriveResponse(pending=released, remaining=step.remaining)
+
+    def ingest_link(self, peers: Sequence[str | PeerBase]) -> IngestLinkResponse:
+        """
+        Link imported people into one.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Every account of ``peers[1:]`` maps to ``peers[0]`` from now on, so
+        every later import puts their records on one person. During the dry
+        run the records already stored move too (``moved_records``). Once the
+        dry run has ended nothing already imported moves: the people being
+        merged must have no imported messages, so call ``ingest_reset()``,
+        link, then import again (``ConflictError`` otherwise).
+        """
+        return IngestLinkResponse.model_validate(
+            self._http.post(
+                routes.workspace_ingest_link(self.workspace_id),
+                body={"peers": [resolve_id(p) for p in peers]},
+            )
+        )
+
+    def ingest_unlink(
+        self,
+        peer: str | PeerBase,
+        *,
+        source: str,
+        source_instance: str,
+        account_id: str,
+    ) -> IngestUnlinkResponse:
+        """
+        Take a linked account back out of ``peer``.
+
+        Experimental: ingest may change or stop working without notice.
+
+        The account maps to the person it was linked from again. During the
+        dry run its stored records go back too; once the dry run has ended,
+        its records must not be imported yet: call ``ingest_reset()`` first.
+        """
+        return IngestUnlinkResponse.model_validate(
+            self._http.post(
+                routes.workspace_ingest_unlink(self.workspace_id),
+                body={
+                    "peer": resolve_id(peer),
+                    "account": {
+                        "source": source,
+                        "source_instance": source_instance,
+                        "id": account_id,
+                    },
+                },
+            )
+        )
+
+    def ingest_reset(self) -> IngestResetResponse:
+        """
+        Delete every session holding imported records, to import again.
+
+        Experimental: ingest may change or stop working without notice.
+
+        The sessions are deleted in the background; ``ingest_status()`` shows
+        them gone at once. People, their configuration and links stay.
+        """
+        return IngestResetResponse.model_validate(
+            self._http.post(routes.workspace_ingest_reset(self.workspace_id))
+        )
+
+    def ingest_status(self) -> IngestStatusResponse:
+        """
+        What this workspace's imports produced, for review before deriving.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Records by derivation state, the tokens still deferred, and how many
+        people and sessions the records map to, with how many of each are not
+        modeled.
+        """
+        return IngestStatusResponse.model_validate(
+            self._http.get(routes.workspace_ingest_status(self.workspace_id))
+        )
+
+    def ingest_sync_states(self) -> list[IngestSyncSource]:
+        """
+        The sources connectors follow in this workspace, with each one's last sync.
+
+        Experimental: ingest may change or stop working without notice.
+        """
+        data = self._http.get(routes.workspace_ingest_sync(self.workspace_id))
+        return [IngestSyncSource.model_validate(item) for item in data]
+
+    def ingest_sync_state(
+        self, source: str, source_instance: str
+    ) -> IngestSyncState | None:
+        """
+        Where the connector following a source has got to; None to start afresh.
+
+        Experimental: ingest may change or stop working without notice.
+        """
+        try:
+            data = self._http.get(
+                routes.workspace_ingest_sync(self.workspace_id, source, source_instance)
+            )
+        except NotFoundError:
+            return None
+        return IngestSyncState.model_validate(data)
+
+    def ingest_save_sync_state(
+        self,
+        source: str,
+        source_instance: str,
+        position: dict[str, Any],
+        *,
+        revision: str | None = None,
+        last_record_at: datetime.datetime | None = None,
+        error: str | None = None,
+    ) -> IngestSyncState:
+        """
+        Save where the connector following a source has got to.
+
+        Experimental: ingest may change or stop working without notice.
+
+        With ``revision`` (the one read), the save is refused with
+        ``ConflictError`` if another runner saved since or a reset forgot the
+        state. The result has the new revision.
+        """
+        body: dict[str, Any] = {"position": position, "error": error}
+        if revision is not None:
+            body["revision"] = revision
+        if last_record_at is not None:
+            body["last_record_at"] = last_record_at.isoformat()
+        return IngestSyncState.model_validate(
+            self._http.put(
+                routes.workspace_ingest_sync(
+                    self.workspace_id, source, source_instance
+                ),
+                body=body,
+            )
+        )
+
+    def ingest_forget_sync_state(self, source: str, source_instance: str) -> bool:
+        """
+        Forget a source's sync state, so its connector reads it from the start.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Returns whether there was one.
+        """
+        data = self._http.delete(
+            routes.workspace_ingest_sync(self.workspace_id, source, source_instance)
+        )
+        return bool(data.get("forgotten"))
+
+    def ingest_people(
+        self, *, page: int = 1, size: int = 50
+    ) -> SyncPage[IngestPerson, IngestPerson]:
+        """
+        The peers created for imported accounts, most records first.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Each lists its source accounts, how many records they wrote, and
+        whether the peer is modeled. Exclude one with
+        ``peer.set_configuration(PeerConfig(observe_me=False))`` before
+        ``ingest_derive()``.
+        """
+
+        def fetch(next_page: int) -> dict[str, Any]:
+            return self._http.get(
+                routes.workspace_ingest_people(self.workspace_id),
+                query={"page": next_page, "size": size},
+            )
+
+        def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return self._http.get(
+                routes.workspace_ingest_people(self.workspace_id),
+                query={"cursor": cursor, "size": size},
+            )
+
+        def fetch_next(next_page: int) -> SyncPage[IngestPerson, IngestPerson]:
+            return SyncPage(
+                fetch(next_page), IngestPerson, None, fetch_next, fetch_cursor
+            )
+
+        return SyncPage(fetch(page), IngestPerson, None, fetch_next, fetch_cursor)
+
+    def ingest_refresh_suggestions(self) -> bool:
+        """
+        Queue a refresh of the suggested links between imported accounts.
+
+        Experimental: ingest may change or stop working without notice.
+
+        The refresh runs in the background, reading the imports as they are
+        when it runs; ``ingest_status().suggestions.refreshing`` is True until
+        it's done. Refresh after importing and before ``ingest_reset()``: the
+        evidence comes from the imported records. Returns whether a refresh
+        was queued (one already waiting covers this call).
+        """
+        response = self._http.post(
+            routes.workspace_ingest_suggestions_refresh(self.workspace_id)
+        )
+        return bool(response.get("queued"))
+
+    def ingest_suggestions(
+        self,
+        *,
+        status: Literal["open", "applied", "accepted", "dismissed"] | None = "open",
+        confidence: Literal["high", "low"] | None = None,
+        stage: Literal["rules", "model"] | None = None,
+        kind: Literal["same_person", "bot", "noisy_session"] | None = None,
+        page: int = 1,
+        size: int = 50,
+    ) -> SyncPage[IngestSuggestion, IngestSuggestion]:
+        """
+        What the organizer noticed about the imports, strongest first, with the
+        evidence.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Each suggestion's ``kind`` says what it is: ``same_person`` (two
+        accounts that look like one person), ``bot`` (an account that looks
+        like a bot its source didn't flag) or ``noisy_session`` (a session whose
+        records come mostly from bots). During the dry run the organizer
+        applies ``high`` ``same_person`` suggestions on its own (``applied``)
+        unless the workspace's ``organizer.apply`` is false; the rest wait for
+        ``ingest_accept_suggestion``. ``status=None`` lists every
+        state; ``kind``, ``stage`` and ``confidence`` narrow it, such as
+        ``stage="model", confidence="high"``.
+        """
+        query: dict[str, Any] = {"page": page, "size": size, "status": status or "all"}
+        if confidence is not None:
+            query["confidence"] = confidence
+        if stage is not None:
+            query["stage"] = stage
+        if kind is not None:
+            query["kind"] = kind
+
+        def fetch(next_page: int) -> dict[str, Any]:
+            return self._http.get(
+                routes.workspace_ingest_suggestions(self.workspace_id),
+                query={**query, "page": next_page},
+            )
+
+        def fetch_next(next_page: int) -> SyncPage[IngestSuggestion, IngestSuggestion]:
+            return SyncPage(fetch(next_page), IngestSuggestion, None, fetch_next)
+
+        return SyncPage(fetch(page), IngestSuggestion, None, fetch_next)
+
+    def ingest_accept_suggestion(
+        self, suggestion_id: str, *, keep: str | PeerBase | None = None
+    ) -> IngestSuggestionAccepted:
+        """
+        Accept a suggestion.
+
+        Experimental: ingest may change or stop working without notice.
+
+        For ``same_person`` it is ``ingest_link`` for the suggestion's two
+        people, keeping the one in its ``keeps`` (or ``keep``): during the dry
+        run their stored records move, and after it it is refused as a link is
+        (``ConflictError``). Accepting an ``applied`` suggestion confirms it.
+        For ``bot`` it turns
+        ``observe_me`` off for the account's person (``ConflictError`` when
+        that person holds other accounts too); for ``noisy_session`` it turns
+        reasoning off for the session. ``keep`` applies to ``same_person``
+        only.
+        """
+        body: dict[str, Any] = {}
+        if keep is not None:
+            body["keep"] = resolve_id(keep)
+        return IngestSuggestionAccepted.model_validate(
+            self._http.post(
+                routes.workspace_ingest_suggestion(
+                    self.workspace_id, suggestion_id, "accept"
+                ),
+                body=body,
+            )
+        )
+
+    def ingest_dismiss_suggestion(self, suggestion_id: str) -> IngestSuggestion:
+        """
+        Dismiss a suggestion: nothing changes, and a refresh won't bring it back.
+
+        Experimental: ingest may change or stop working without notice.
+
+        The organizer never applies a dismissed suggestion. One it already
+        applied is taken back with ``ingest_undo_suggestion`` instead.
+        """
+        return IngestSuggestion.model_validate(
+            self._http.post(
+                routes.workspace_ingest_suggestion(
+                    self.workspace_id, suggestion_id, "dismiss"
+                )
+            )
+        )
+
+    def ingest_undo_suggestion(self, suggestion_id: str) -> IngestSuggestionUndone:
+        """
+        Take back the link an applied or accepted ``same_person`` suggestion made.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Only during the dry run (``ConflictError`` after it). Every account
+        the link moved goes back to the person it was on before, with its
+        stored records, and the suggestion becomes ``dismissed``, so the
+        organizer never applies it again.
+        """
+        return IngestSuggestionUndone.model_validate(
+            self._http.post(
+                routes.workspace_ingest_suggestion(
+                    self.workspace_id, suggestion_id, "undo"
+                )
+            )
+        )
+
+    def ingest_decisions(
+        self,
+        *,
+        peer: str | PeerBase | None = None,
+        page: int = 1,
+        size: int = 50,
+    ) -> SyncPage[IngestDecision, IngestDecision]:
+        """
+        Who decided who is who, and why: the workspace's decision log, newest first.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Every suggestion the organizer applied, and every one a person
+        accepted, dismissed or undid, with its evidence as it was then; and
+        every direct link and unlink. ``peer`` keeps only decisions about that
+        person.
+        """
+        query: dict[str, Any] = {"page": page, "size": size}
+        if peer is not None:
+            query["peer_id"] = resolve_id(peer)
+
+        def fetch(next_page: int) -> dict[str, Any]:
+            return self._http.get(
+                routes.workspace_ingest_decisions(self.workspace_id),
+                query={**query, "page": next_page},
+            )
+
+        def fetch_next(next_page: int) -> SyncPage[IngestDecision, IngestDecision]:
+            return SyncPage(fetch(next_page), IngestDecision, None, fetch_next)
+
+        return SyncPage(fetch(page), IngestDecision, None, fetch_next)
+
+    def ingest_sessions(
+        self, *, page: int = 1, size: int = 50
+    ) -> SyncPage[IngestSession, IngestSession]:
+        """
+        The sessions created for imported containers, most records first.
+
+        Experimental: ingest may change or stop working without notice.
+
+        Each gives its container's display name and source, how many records
+        it holds, and whether reasoning is on for it.
+        """
+
+        def fetch(next_page: int) -> dict[str, Any]:
+            return self._http.get(
+                routes.workspace_ingest_sessions(self.workspace_id),
+                query={"page": next_page, "size": size},
+            )
+
+        def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return self._http.get(
+                routes.workspace_ingest_sessions(self.workspace_id),
+                query={"cursor": cursor, "size": size},
+            )
+
+        def fetch_next(next_page: int) -> SyncPage[IngestSession, IngestSession]:
+            return SyncPage(
+                fetch(next_page), IngestSession, None, fetch_next, fetch_cursor
+            )
+
+        return SyncPage(fetch(page), IngestSession, None, fetch_next, fetch_cursor)
 
     @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
     def schedule_dream(
@@ -1059,6 +1597,7 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         observed: str | PeerBase | None = None,
         observer: str | PeerBase | None = None,
         *,
+        filters: dict[str, object] | None = None,
         page: int = 1,
         size: int = 50,
     ) -> SyncPage[DreamRunResponse, DreamRunResponse]:
@@ -1066,12 +1605,17 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         List dream runs in the workspace, newest first (Representation History).
 
         Each run records what one dream changed in a representation. Runs are
-        kept for the server's retention window (30 days by default).
+        not pruned unless the server sets a retention window.
 
         Args:
             observed: Only runs about this peer (ID string or Peer object).
             observer: Only runs from this observer's perspective. Combine with
                 ``observed`` for a single representation.
+            filters: Filter object, e.g.
+                ``{"started_at": {"gte": "2026-01-01"}}`` for the runs that
+                started in a date range. Filterable fields: ``started_at``,
+                ``finished_at``, ``observer_id``, ``observed_id``. Requires a
+                server that accepts ``filters`` on the dream list.
             page: Page number (1-indexed). Default: 1.
             size: Number of items per page. Default: 50.
 
@@ -1084,6 +1628,8 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
             body["observed_id"] = resolve_id(observed)
         if observer is not None:
             body["observer_id"] = resolve_id(observer)
+        if filters:
+            body["filters"] = filters
 
         def fetch(next_page: int) -> dict[str, Any]:
             return self._http.post(
@@ -1092,12 +1638,21 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
                 query={"page": next_page, "size": size},
             )
 
+        def fetch_cursor(cursor: str) -> dict[str, Any]:
+            return self._http.post(
+                routes.dreams_list(self.workspace_id),
+                body=body or None,
+                query={"cursor": cursor, "size": size},
+            )
+
         def fetch_next(
             next_page: int,
         ) -> SyncPage[DreamRunResponse, DreamRunResponse]:
-            return SyncPage(fetch(next_page), DreamRunResponse, None, fetch_next)
+            return SyncPage(
+                fetch(next_page), DreamRunResponse, None, fetch_next, fetch_cursor
+            )
 
-        return SyncPage(fetch(page), DreamRunResponse, None, fetch_next)
+        return SyncPage(fetch(page), DreamRunResponse, None, fetch_next, fetch_cursor)
 
     def get_dream(self, run_id: str) -> DreamRunDetailResponse:
         """

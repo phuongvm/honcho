@@ -13,7 +13,7 @@ Asserts that:
 # endregion
 
 from collections.abc import Iterator
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 from uuid import uuid4
 
 import pytest
@@ -21,6 +21,7 @@ from prometheus_client import REGISTRY
 
 from src.config import REASONING_LEVELS, settings
 from src.dreamer.specialists import BaseSpecialist
+from src.schemas.api import IngestRejectionReason
 from src.telemetry.events import ALL_EVENT_TYPES, HIGH_VOLUME_EVENT_TYPES
 from src.telemetry.events.base import BaseEvent
 from src.telemetry.prometheus.metrics import (
@@ -59,7 +60,7 @@ def metrics_enabled(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     yield ns
 
 
-# The six TenantScopedCounter metrics (`_total` names). `TenantScopedCounter.labels()`
+# The seven TenantScopedCounter metrics (`_total` names). `TenantScopedCounter.labels()`
 # always injects `tenant_id` -- "" when MULTI_TENANT is off or nothing is bound --
 # beside `namespace`. Prometheus treats an empty label value as
 # equivalent to an absent one, but the prometheus_client REGISTRY does not: it keeps
@@ -74,6 +75,7 @@ _TENANT_SCOPED_COUNTER_NAMES = frozenset(
         "deriver_tokens_processed_total",
         "dialectic_tokens_processed_total",
         "dreamer_tokens_processed_total",
+        "organizer_tokens_processed_total",
     }
 )
 
@@ -185,6 +187,7 @@ _API_DERIVER_METRIC_GAUGES = (
     "dreams_due",
     "message_embeddings_pending",
     "message_embeddings_pending_due",
+    "ingest_records_pending",
 )
 
 
@@ -220,6 +223,22 @@ def test_api_init_materializes_dialectic_and_embed():
     assert sample("embed_now_tasks_in_flight") == 0.0  # gauge, explicit .set(0)
     for gauge in _API_DERIVER_METRIC_GAUGES:
         assert sample(gauge) == 0.0, f"{gauge} was not zero-initialized"
+
+
+@pytest.mark.usefixtures("metrics_enabled")
+def test_api_init_materializes_every_ingest_outcome():
+    """Each outcome, and each rejection reason, exists at 0 on the API process."""
+    prometheus_metrics.initialize_bounded_metrics(instance_type="api")
+    assert sample("ingest_records_total", outcome="created", reason="") == 0.0
+    assert sample("ingest_records_total", outcome="duplicate", reason="") == 0.0
+    for reason in get_args(IngestRejectionReason):
+        assert sample("ingest_records_total", outcome="rejected", reason=reason) == 0.0
+
+
+@pytest.mark.usefixtures("metrics_enabled")
+def test_deriver_init_does_not_touch_ingest_records():
+    prometheus_metrics.initialize_bounded_metrics(instance_type="deriver")
+    assert sample("ingest_records_total", outcome="created", reason="") is None
 
 
 @pytest.mark.usefixtures("metrics_enabled")
@@ -583,3 +602,21 @@ def test_pagination_offset_shim_init_follows_where_it_can_run(
     for outcome in PaginationShimOutcomes:
         value = sample("pagination_offset_shim_total", outcome=outcome.value)
         assert value == (0.0 if materialized else None)
+
+
+@pytest.mark.usefixtures("metrics_enabled")
+def test_deriver_init_materializes_organizer_tokens():
+    """The organize task runs in the deriver: its token series exist at 0 there."""
+    from src.telemetry.prometheus.metrics import ORGANIZER_DECISIONS
+
+    prometheus_metrics.initialize_bounded_metrics(instance_type="deriver")
+    for decision in ORGANIZER_DECISIONS:
+        for token_type in TokenTypes:
+            assert (
+                sample(
+                    "organizer_tokens_processed_total",
+                    decision=decision,
+                    token_type=token_type.value,
+                )
+                == 0.0
+            )

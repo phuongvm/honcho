@@ -5,7 +5,7 @@ import random
 import signal
 import time
 from asyncio import Task
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from logging import getLogger
 from typing import Any, NamedTuple, cast
@@ -28,9 +28,16 @@ from src.crud.deriver import (
     claim_heartbeat_interval_seconds,
     claim_rows_query,
     not_paused_clause,
+    queue_ids_locked_in_order,
 )
 from src.crud.deriver import (
     cleanup_stale_work_units as crud_cleanup_stale_work_units,
+)
+from src.crud.write_receipt import (
+    complete_representation_entries,
+    complete_summary_entries,
+    fail_entries,
+    receipt_tenant_id,
 )
 from src.db import tenant_context
 from src.dependencies import service_db
@@ -507,14 +514,6 @@ class QueueManager:
             claimed_mapping = await self.claim_work_units(db, available_units)
             await db.commit()
 
-            # ai: only the units claim_work_units took; a candidate another claimer won is not a claim
-            if settings.METRICS.ENABLED and settings.DERIVER.TENANT_FAIRNESS_METRICS:
-                oldest_by_key = {row[0]: row[3] for row in available_rows}
-                prometheus_metrics.record_deriver_claims(
-                    (tenant_id_for_work_unit_key(key), oldest_by_key[key])
-                    for key in claimed_mapping
-                )
-
             return claimed_mapping
 
     async def claim_work_units(
@@ -844,23 +843,15 @@ class QueueManager:
                                 break
 
                             try:
-                                # Extract observers from the payload (handle both old and new format)
-                                payload = items_to_process[0].payload
-                                observers = payload.get("observers")
-                                if observers is None:
-                                    # Legacy format: single observer string
-                                    legacy_observer = payload.get("observer")
-                                    if legacy_observer:
-                                        observers = [legacy_observer]
-                                    else:
-                                        observers = []
+                                # The batch derives for its first row's observers.
+                                observers = _observers_of(items_to_process[0])
 
                                 queue_item_message_ids = [
                                     item.message_id
                                     for item in items_to_process
                                     if item.message_id is not None
                                 ]
-                                await process_representation_batch(
+                                failed_observers = await process_representation_batch(
                                     messages_context,
                                     message_level_configuration,
                                     observers=observers,
@@ -875,7 +866,10 @@ class QueueManager:
                                     batch_max_tokens=batch_result.batch_max_tokens,
                                 )
                                 await self.mark_queue_items_as_processed(
-                                    items_to_process, work_unit_key
+                                    items_to_process,
+                                    work_unit_key,
+                                    observers=observers,
+                                    failed_observers=failed_observers,
                                 )
                                 queue_item_count += len(items_to_process)
                             except Exception as e:
@@ -1399,19 +1393,24 @@ class QueueManager:
     async def _clear_work_unit_retry_attempts(self, work_unit_key: str) -> None:
         """Drop the shared attempt count from remaining unprocessed items.
 
-        One statement on purpose: a multi-row ``SELECT ... FOR UPDATE`` here
-        would take locks on ``queue`` in scan order, which is a deadlock partner
-        for any other multi-row writer on the same table. The JSONB ``-``
-        operator does the strip server-side, so no rows are locked ahead of the
-        write and there is no lock order to get wrong.
+        The rows are locked in id order, like every multi-row queue write
+        (``queue_ids_locked_in_order``): session and workspace deletion lock the
+        same rows in id order, and a plain predicate UPDATE would take them in
+        scan order. The JSONB ``-`` operator still does the strip server-side.
         """
         async with service_db("clear_work_unit_retry_attempts") as db:
             await db.execute(
                 update(models.QueueItem)
                 .where(
-                    models.QueueItem.work_unit_key == work_unit_key,
-                    models.QueueItem.processed.is_(False),
-                    models.QueueItem.payload.has_key(RETRY_ATTEMPTS_PAYLOAD_KEY),
+                    models.QueueItem.id.in_(
+                        queue_ids_locked_in_order(
+                            models.QueueItem.work_unit_key == work_unit_key,
+                            models.QueueItem.processed.is_(False),
+                            models.QueueItem.payload.has_key(
+                                RETRY_ATTEMPTS_PAYLOAD_KEY
+                            ),
+                        )
+                    )
                 )
                 .values(
                     # literal(..., Text) is required: an untyped bind leaves
@@ -1434,28 +1433,79 @@ class QueueManager:
         """
         error_msg = escape_unstorable(f"{error.__class__.__name__}: {error}")[:65535]
         async with service_db("mark_invalid_work_unit_as_errored") as db:
+            await _fail_receipts_of_pending_items(
+                db, work_unit_key, observed=None, error=error_msg
+            )
             await db.execute(
                 update(models.QueueItem)
                 .where(
-                    models.QueueItem.work_unit_key == work_unit_key,
-                    models.QueueItem.processed.is_(False),
+                    models.QueueItem.id.in_(
+                        queue_ids_locked_in_order(
+                            models.QueueItem.work_unit_key == work_unit_key,
+                            models.QueueItem.processed.is_(False),
+                        )
+                    )
                 )
                 .values(processed=True, error=error_msg)
             )
             await db.commit()
 
     async def mark_queue_items_as_processed(
-        self, items: list[QueueItem], work_unit_key: str
+        self,
+        items: list[QueueItem],
+        work_unit_key: str,
+        *,
+        observers: Sequence[str] = (),
+        failed_observers: Mapping[str, str] | None = None,
     ) -> None:
+        """Mark items processed, and complete the receipt entries they finish.
+
+        Args:
+            items: The processed queue items
+            work_unit_key: Their work unit
+            observers: For a representation batch, the observers it derived for
+            failed_observers: For a representation batch, the observers whose
+                save failed while another's succeeded, with each error
+        """
         if not items:
             return
         async with service_db("process_queue_item_batch") as db:
             work_unit = parse_work_unit_key(work_unit_key)
             item_ids = [item.id for item in items]
+            # Receipts before the queue rows, in the lock order of CLAUDE.md.
+            with_receipt = _receipt_rows(items)
+            if with_receipt:
+                tenant_id = receipt_tenant_id(items[0].tenant_id)
+                if work_unit.task_type == "representation" and work_unit.observed:
+                    await complete_representation_entries(
+                        db,
+                        tenant_id=tenant_id,
+                        observed=work_unit.observed,
+                        observers=observers,
+                        processed=[
+                            (item.receipt_id, item.message_id, _observers_of(item))
+                            for item in items
+                            if item.receipt_id is not None
+                            and item.message_id is not None
+                        ],
+                        failed_observers=failed_observers or {},
+                    )
+                elif work_unit.task_type == "summary":
+                    await complete_summary_entries(
+                        db, tenant_id=tenant_id, processed=with_receipt
+                    )
+            # Queue rows in id order, then the claim row: the order session and
+            # workspace deletion take them in (crud.delete_queue_items_and_claims).
             await db.execute(
                 update(models.QueueItem)
-                .where(models.QueueItem.id.in_(item_ids))
-                .where(models.QueueItem.work_unit_key == work_unit_key)
+                .where(
+                    models.QueueItem.id.in_(
+                        queue_ids_locked_in_order(
+                            models.QueueItem.id.in_(item_ids),
+                            models.QueueItem.work_unit_key == work_unit_key,
+                        )
+                    )
+                )
                 .values(processed=True)
             )
             await db.execute(
@@ -1466,7 +1516,7 @@ class QueueManager:
             await db.commit()
 
             if (
-                work_unit.task_type in ["representation", "summary"]
+                work_unit.task_type not in ("webhook", "reconciler")
                 and work_unit.workspace_name is not None
                 and settings.METRICS.ENABLED
             ):
@@ -1483,14 +1533,26 @@ class QueueManager:
         if not item:
             return
         async with service_db("mark_queue_item_as_errored") as db:
+            stored_error = escape_unstorable(error)[:65535]
+            # Receipts before the queue row, in the lock order of CLAUDE.md.
+            with_receipt = _receipt_rows([item])
+            if with_receipt:
+                await fail_entries(
+                    db,
+                    tenant_id=receipt_tenant_id(item.tenant_id),
+                    task_type=item.task_type,
+                    errored=with_receipt,
+                    observed=_observed_peer(work_unit_key),
+                    error=stored_error,
+                )
             await db.execute(
                 update(models.QueueItem)
                 .where(models.QueueItem.id == item.id)
                 .where(models.QueueItem.work_unit_key == work_unit_key)
-                # Escape before truncating: an exception message can echo a NUL or
-                # lone surrogate from its input, and Postgres would reject the
+                # Escaped before truncating: an exception message can echo a NUL
+                # or lone surrogate from its input, and Postgres would reject the
                 # UPDATE, leaving the item unprocessed and claimable forever.
-                .values(processed=True, error=escape_unstorable(error)[:65535])
+                .values(processed=True, error=stored_error)
             )
             await db.execute(
                 update(models.ActiveQueueSession)
@@ -1506,12 +1568,24 @@ class QueueManager:
             + "MULTI_TENANT is enabled"
         )
         async with service_db("fail_unscoped_work_unit") as db:
+            await _fail_receipts_of_pending_items(
+                db,
+                work_unit_key,
+                observed=_observed_peer(work_unit_key),
+                error=error,
+            )
             result = cast(
                 CursorResult[Any],
                 await db.execute(
                     update(models.QueueItem)
-                    .where(models.QueueItem.work_unit_key == work_unit_key)
-                    .where(models.QueueItem.processed.is_(False))
+                    .where(
+                        models.QueueItem.id.in_(
+                            queue_ids_locked_in_order(
+                                models.QueueItem.work_unit_key == work_unit_key,
+                                models.QueueItem.processed.is_(False),
+                            )
+                        )
+                    )
                     .values(processed=True, error=error)
                 ),
             )
@@ -1560,6 +1634,69 @@ class QueueManager:
             )
             await db.commit()
             return result.rowcount > 0
+
+
+def _observed_peer(work_unit_key: str) -> str | None:
+    """The observed peer a work unit key names; None when the key doesn't parse."""
+    try:
+        return parse_work_unit_key(work_unit_key).observed
+    except ValueError:
+        return None
+
+
+def _observers_of(item: QueueItem) -> list[str]:
+    """The observers a representation row asks for, in either payload format."""
+    payload = item.payload or {}
+    observers = payload.get("observers")
+    if observers is not None:
+        return list(observers)
+    legacy = payload.get("observer")
+    return [legacy] if legacy else []
+
+
+def _receipt_rows(items: Sequence[QueueItem]) -> list[tuple[str, int]]:
+    """(receipt id, message id) of each item a write receipt waits on."""
+    return [
+        (item.receipt_id, item.message_id)
+        for item in items
+        if item.receipt_id is not None and item.message_id is not None
+    ]
+
+
+async def _fail_receipts_of_pending_items(
+    db: AsyncSession, work_unit_key: str, *, observed: str | None, error: str
+) -> None:
+    """Fail the receipt entries of a work unit's pending items, which are about
+    to be marked errored together."""
+    rows = (
+        await db.execute(
+            select(
+                models.QueueItem.tenant_id,
+                models.QueueItem.task_type,
+                models.QueueItem.receipt_id,
+                models.QueueItem.message_id,
+            ).where(
+                models.QueueItem.work_unit_key == work_unit_key,
+                models.QueueItem.processed.is_(False),
+                models.QueueItem.receipt_id.is_not(None),
+                models.QueueItem.message_id.is_not(None),
+            )
+        )
+    ).all()
+    groups: dict[tuple[str | None, str], list[tuple[str, int]]] = {}
+    for tenant_id, task_type, receipt_id, message_id in rows:
+        groups.setdefault((tenant_id, task_type), []).append((receipt_id, message_id))
+    for (tenant_id, task_type), errored in sorted(
+        groups.items(), key=lambda group: (group[0][0] or "", group[0][1])
+    ):
+        await fail_entries(
+            db,
+            tenant_id=receipt_tenant_id(tenant_id),
+            task_type=task_type,
+            errored=errored,
+            observed=observed,
+            error=error,
+        )
 
 
 async def main():
