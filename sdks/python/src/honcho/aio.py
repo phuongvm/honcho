@@ -37,6 +37,8 @@ from .api_types import (
     ExperimentalFeature,
     IngestDecision,
     IngestDeriveResponse,
+    IngestEstimateResponse,
+    IngestHoldResult,
     IngestLinkResponse,
     IngestSuggestion,
     IngestSuggestionAccepted,
@@ -79,7 +81,7 @@ from .conclusions import (
 )
 from .http import routes
 from .http.exceptions import NotFoundError
-from .ingest import ingest_batches, offset_results
+from .ingest import derive_body, estimate_query, ingest_batches, offset_results
 from .message import Message
 from .mixins import AsyncMetadataConfigMixin
 from .pagination import AsyncPage, cursor_query
@@ -248,6 +250,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
             configuration=peer_data.configuration,
             created_at=peer_data.created_at,
             uid=peer_data.uid,
+            merged_into=peer_data.merged_into,
         )
 
     async def peers(
@@ -257,6 +260,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
         page: int = 1,
         size: int = 50,
         reverse: bool = False,
+        exclude_merged: bool = False,
     ) -> AsyncPage[PeerResponse, Peer]:
         """
         Get all peers in the current workspace asynchronously.
@@ -266,14 +270,21 @@ class HonchoAio(AsyncMetadataConfigMixin):
             page: Page number (1-indexed). Default: 1.
             size: Number of items per page. Default: 50.
             reverse: If True, reverses the default ordering. Default: False.
+            exclude_merged: Experimental. Leave out peers linked into another peer
+                (those whose ``merged_into`` is set). Default: False.
         """
         await self._honcho._ensure_workspace_async()
+        body: dict[str, Any] = {}
+        if filters:
+            body["filters"] = filters
+        if exclude_merged:
+            body["exclude_merged"] = True
         query: dict[str, Any] = {"page": page, "size": size}
         if reverse:
             query["reverse"] = "true"
         data = await self._honcho._async_http_client.post(
             routes.peers_list(self._honcho.workspace_id),
-            body={"filters": filters} if filters else None,
+            body=body or None,
             query=query,
         )
 
@@ -286,6 +297,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
                 configuration=peer.configuration,
                 created_at=peer.created_at,
                 uid=peer.uid,
+                merged_into=peer.merged_into,
             )
 
         async def fetch_next(next_page: int) -> AsyncPage[PeerResponse, Peer]:
@@ -295,7 +307,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
                 next_query["reverse"] = "true"
             next_data = await self._honcho._async_http_client.post(
                 routes.peers_list(self._honcho.workspace_id),
-                body={"filters": filters} if filters else None,
+                body=body or None,
                 query=next_query,
             )
             return AsyncPage(
@@ -305,7 +317,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
         async def fetch_cursor(cursor: str) -> dict[str, Any]:
             return await self._honcho._async_http_client.post(
                 routes.peers_list(self._honcho.workspace_id),
-                body={"filters": filters} if filters else None,
+                body=body or None,
                 query=cursor_query(query, cursor),
             )
 
@@ -819,18 +831,26 @@ class HonchoAio(AsyncMetadataConfigMixin):
             results.extend(offset_results(data, offset))
         return IngestResponse(records=results)
 
-    async def ingest_derive(self) -> IngestDeriveResponse:
+    async def ingest_derive(
+        self,
+        *,
+        source: str | None = None,
+        source_instance: str | None = None,
+        created_before: datetime | None = None,
+    ) -> IngestDeriveResponse:
         """Derive the records ingested with ``derive="later"`` asynchronously.
 
         Experimental: ingest may change or stop working without notice.
 
         See `Honcho.ingest_derive`.
         """
+        body = derive_body(source, source_instance, created_before)
         released = 0
         while True:
             step = IngestDeriveResponse.model_validate(
                 await self._honcho._async_http_client.post(
-                    routes.workspace_ingest_derive(self._honcho.workspace_id)
+                    routes.workspace_ingest_derive(self._honcho.workspace_id),
+                    body=body,
                 )
             )
             released += step.pending
@@ -845,6 +865,32 @@ class HonchoAio(AsyncMetadataConfigMixin):
         return IngestLinkResponse.model_validate(
             await self._honcho._async_http_client.post(
                 routes.workspace_ingest_link(self._honcho.workspace_id),
+                body={"peers": [resolve_id(p) for p in peers]},
+            )
+        )
+
+    async def ingest_release(self, peers: Sequence[str | PeerBase]) -> IngestHoldResult:
+        """Release people whose accounts were held for review, asynchronously.
+        See `Honcho.ingest_release`.
+
+        Experimental: ingest may change or stop working without notice.
+        """
+        return IngestHoldResult.model_validate(
+            await self._honcho._async_http_client.post(
+                routes.workspace_ingest_release(self._honcho.workspace_id),
+                body={"peers": [resolve_id(p) for p in peers]},
+            )
+        )
+
+    async def ingest_discard(self, peers: Sequence[str | PeerBase]) -> IngestHoldResult:
+        """Discard people whose accounts were held for review, asynchronously.
+        See `Honcho.ingest_discard`.
+
+        Experimental: ingest may change or stop working without notice.
+        """
+        return IngestHoldResult.model_validate(
+            await self._honcho._async_http_client.post(
+                routes.workspace_ingest_discard(self._honcho.workspace_id),
                 body={"peers": [resolve_id(p) for p in peers]},
             )
         )
@@ -883,6 +929,26 @@ class HonchoAio(AsyncMetadataConfigMixin):
         return IngestResetResponse.model_validate(
             await self._honcho._async_http_client.post(
                 routes.workspace_ingest_reset(self._honcho.workspace_id)
+            )
+        )
+
+    async def ingest_estimate(
+        self,
+        *,
+        days: Sequence[int] | None = None,
+        source: str | None = None,
+        source_instance: str | None = None,
+    ) -> IngestEstimateResponse:
+        """The tokens this workspace's imports will derive, asynchronously.
+
+        Experimental: ingest may change or stop working without notice.
+
+        See `Honcho.ingest_estimate`.
+        """
+        return IngestEstimateResponse.model_validate(
+            await self._honcho._async_http_client.get(
+                routes.workspace_ingest_estimate(self._honcho.workspace_id),
+                query=estimate_query(days, source, source_instance),
             )
         )
 
@@ -1113,6 +1179,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
         self,
         *,
         peer: str | PeerBase | None = None,
+        record_id: str | None = None,
         page: int = 1,
         size: int = 50,
     ) -> AsyncPage[IngestDecision, IngestDecision]:
@@ -1125,6 +1192,8 @@ class HonchoAio(AsyncMetadataConfigMixin):
         query: dict[str, Any] = {"page": page, "size": size}
         if peer is not None:
             query["peer_id"] = resolve_id(peer)
+        if record_id is not None:
+            query["record_id"] = record_id
 
         async def fetch(next_page: int) -> dict[str, Any]:
             return await self._honcho._async_http_client.get(
@@ -1323,6 +1392,7 @@ class PeerAio(AsyncMetadataConfigMixin):
         self._peer._configuration = peer.configuration
         self._peer._created_at = peer.created_at
         self._peer._uid = peer.uid
+        self._peer._merged_into = peer.merged_into
 
     async def get_metadata(self) -> dict[str, object]:
         """Get metadata from the server asynchronously."""
@@ -1919,7 +1989,7 @@ class SessionAio(AsyncMetadataConfigMixin):
 
         peers_data: list[Any] = data.get("items", [])
         return [
-            Peer(p.id, self._session._honcho, uid=p.uid)
+            Peer(p.id, self._session._honcho, uid=p.uid, merged_into=p.merged_into)
             for p in (PeerResponse.model_validate(peer) for peer in peers_data)
         ]
 

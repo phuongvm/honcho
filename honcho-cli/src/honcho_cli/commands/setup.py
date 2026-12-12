@@ -10,6 +10,7 @@ import contextlib
 import json
 import time
 import webbrowser
+from typing import Any
 
 import typer
 from honcho import (
@@ -45,6 +46,7 @@ _console = Console(stderr=True)
 # --------------------------------------------------------------------------- #
 # shared helpers
 
+
 def _redact(api_key: str) -> str:
     """Show ``***<last4>`` — enough to compare keys without leaking the body."""
     if not api_key:
@@ -65,9 +67,12 @@ def _read_file_values() -> tuple[str, str]:
         return "", ""
     if not isinstance(data, dict):
         return "", ""
-    key = data.get("apiKey") if isinstance(data.get("apiKey"), str) else ""
-    url = data.get("environmentUrl") if isinstance(data.get("environmentUrl"), str) else ""
-    return key, url
+    key = data.get("apiKey")
+    url = data.get("environmentUrl")
+    return (
+        key if isinstance(key, str) else "",
+        url if isinstance(url, str) else "",
+    )
 
 
 def _test_connection(base_url: str, api_key: str) -> tuple[bool, str]:
@@ -77,7 +82,9 @@ def _test_connection(base_url: str, api_key: str) -> tuple[bool, str]:
     substrings of error messages — robust to SDK message changes and locale.
     """
     try:
-        client = Honcho(base_url=base_url, api_key=api_key, default_headers=identity_headers())
+        client = Honcho(
+            base_url=base_url, api_key=api_key, default_headers=identity_headers()
+        )
         list(client.workspaces())
         return True, "OK"
     except AuthenticationError:
@@ -99,9 +106,13 @@ def _experimental_features(base_url: str, api_key: str) -> str:
     error reading it never fails `doctor`.
     """
     try:
-        client = Honcho(base_url=base_url, api_key=api_key, default_headers=identity_headers())
+        client = Honcho(
+            base_url=base_url, api_key=api_key, default_headers=identity_headers()
+        )
         if not hasattr(client, "experimental_features"):
-            return "not readable with this honcho-ai SDK version; upgrade it to see them"
+            return (
+                "not readable with this honcho-ai SDK version; upgrade it to see them"
+            )
         on = [f.name for f in client.experimental_features() if f.enabled]
     except NotFoundError:
         return "not reported by this server"
@@ -118,9 +129,17 @@ def _pick(flag_val: str | None, file_val: str) -> str:
 # --------------------------------------------------------------------------- #
 # honcho init
 
+
 def init(
-    api_key: str | None = typer.Option(None, "--api-key", envvar="HONCHO_API_KEY", help="API key (admin JWT)"),
-    base_url: str | None = typer.Option(None, "--base-url", envvar="HONCHO_BASE_URL", help="Honcho API URL (e.g. https://api.honcho.dev, http://localhost:8000)"),
+    api_key: str | None = typer.Option(
+        None, "--api-key", envvar="HONCHO_API_KEY", help="API key (admin JWT)"
+    ),
+    base_url: str | None = typer.Option(
+        None,
+        "--base-url",
+        envvar="HONCHO_BASE_URL",
+        help="Honcho API URL (e.g. https://api.honcho.dev, http://localhost:8000)",
+    ),
     json_output: bool = typer.Option(False, "--json", help="Force JSON output"),
 ) -> None:
     """Set API key and server URL in ~/.honcho/config.json.
@@ -139,10 +158,13 @@ def init(
 
     if not use_json():
         _console.print()
-        _console.print(Panel(
-            f"[bold {BRAND}]{BANNER}[/bold {BRAND}]\n\n     Memory that reasons",
-            expand=False, subtitle=f"Honcho CLI · v{__version__}",
-        ))
+        _console.print(
+            Panel(
+                f"[bold {BRAND}]{BANNER}[/bold {BRAND}]\n\n     Memory that reasons",
+                expand=False,
+                subtitle=f"Honcho CLI · v{__version__}",
+            )
+        )
         _console.print()
         _console.print()
 
@@ -212,7 +234,9 @@ def _prompt_auth_method(has_creds: bool, device_available: bool) -> str:
     options: list[str] = []
     if device_available:
         options.append("device")
-        _console.print(f"  [dim]({len(options)})[/dim] Log in with your browser (device code)")
+        _console.print(
+            f"  [dim]({len(options)})[/dim] Log in with your browser (device code)"
+        )
     options.append("key")
     _console.print(f"  [dim]({len(options)})[/dim] Paste an API key")
     if has_creds:
@@ -221,7 +245,9 @@ def _prompt_auth_method(has_creds: bool, device_available: bool) -> str:
     # default to keeping existing creds so a returning user pressing Enter doesn't
     # get dropped into an unwanted browser login that overwrites them
     default = str(options.index("keep") + 1) if "keep" in options else "1"
-    choice = typer.prompt("  Choice", default=default, show_default=True, prompt_suffix=": ").strip()
+    choice = typer.prompt(
+        "  Choice", default=default, show_default=True, prompt_suffix=": "
+    ).strip()
     try:
         idx = int(choice)
     except ValueError:
@@ -245,30 +271,35 @@ def _device_login(base_url: str) -> OAuthTokens:
         device = oauth.request_device_code(endpoints)
     except oauth.OAuthFlowError as e:
         _console.print(f"  {ICON_FAIL} [red]Could not start device login[/red]: {e}")
-        raise typer.Exit(1) from e
+        raise typer.Exit(1) from None
 
     _console.print()
-    _console.print(f"  Enter this code to authorize: [bold {BRAND}]{device.user_code}[/bold {BRAND}]")
+    _console.print(
+        f"  Enter this code to authorize: [bold {BRAND}]{device.user_code}[/bold {BRAND}]"
+    )
     _console.print(f"  [dim]at[/dim] {device.verification_uri}")
     _console.print()
+    # Headless is expected: the URL is printed above.
     with contextlib.suppress(Exception):
         webbrowser.open(device.verification_uri_complete)
 
     try:
         with _console.status("Waiting for approval…", spinner="dots"):
             tokens = oauth.poll_for_token(endpoints, device)
-    except oauth.AccessDenied as e:
+    except oauth.AccessDenied:
         _console.print(f"  {ICON_FAIL} [red]Authorization denied[/red]")
-        raise typer.Exit(1) from e
-    except (oauth.DeviceCodeExpired, oauth.AuthorizationTimeout) as e:
-        _console.print(f"  {ICON_FAIL} [red]Code expired[/red] — run `honcho init` to try again")
-        raise typer.Exit(1) from e
+        raise typer.Exit(1) from None
+    except (oauth.DeviceCodeExpired, oauth.AuthorizationTimeout):
+        _console.print(
+            f"  {ICON_FAIL} [red]Code expired[/red] — run `honcho init` to try again"
+        )
+        raise typer.Exit(1) from None
     except oauth.OAuthFlowError as e:
         _console.print(f"  {ICON_FAIL} [red]Login failed[/red]: {e}")
-        raise typer.Exit(1) from e
-    except KeyboardInterrupt as e:
+        raise typer.Exit(1) from None
+    except KeyboardInterrupt:
         _console.print(f"  {ICON_FAIL} [red]Cancelled[/red]")
-        raise typer.Exit(1) from e
+        raise typer.Exit(1) from None
 
     return OAuthTokens.from_response(
         tokens,
@@ -294,14 +325,20 @@ def _prompt_api_key(value: str) -> str:
         _console.print(f"  [dim]Current API key: {redacted}[/dim]")
         _console.print("  [dim](1)[/dim] Keep current key")
         _console.print("  [dim](2)[/dim] Enter a new key")
-        choice = typer.prompt("  Choice", default="1", show_default=True, prompt_suffix=": ").strip()
+        choice = typer.prompt(
+            "  Choice", default="1", show_default=True, prompt_suffix=": "
+        ).strip()
         if choice == "2":
-            raw = typer.prompt("  API key", default="", show_default=False, prompt_suffix=": ").strip()
+            raw = typer.prompt(
+                "  API key", default="", show_default=False, prompt_suffix=": "
+            ).strip()
             return raw
         return value
     else:
         _console.print("  [dim]Not needed for local dev — press Enter to skip[/dim]")
-        raw = typer.prompt("  API key", default="", show_default=False, prompt_suffix=": ").strip()
+        raw = typer.prompt(
+            "  API key", default="", show_default=False, prompt_suffix=": "
+        ).strip()
         return raw
 
 
@@ -324,9 +361,13 @@ def _prompt_url(value: str) -> str:
         raise typer.Exit(1)
 
     default = _normalize_url(value) if value else DEFAULT_BASE_URL
-    _console.print("  [dim]Use https://api.honcho.dev for the hosted Honcho instance[/dim]")
+    _console.print(
+        "  [dim]Use https://api.honcho.dev for the hosted Honcho instance[/dim]"
+    )
     while True:
-        raw = typer.prompt("  Honcho URL", default=default, show_default=True, prompt_suffix=": ").strip()
+        raw = typer.prompt(
+            "  Honcho URL", default=default, show_default=True, prompt_suffix=": "
+        ).strip()
         url = _normalize_url(raw)
         if url.startswith(("http://", "https://")):
             return url
@@ -335,9 +376,10 @@ def _prompt_url(value: str) -> str:
 
 def _check_connection(base_url: str, api_key: str) -> None:
 
-
     if not use_json():
-        _console.print(f"\n  {ICON_RUN} [dim]Testing connection to {base_url}...[/dim]", end=" ")
+        _console.print(
+            f"\n  {ICON_RUN} [dim]Testing connection to {base_url}...[/dim]", end=" "
+        )
     ok, detail = _test_connection(base_url, api_key)
     if not ok:
         if use_json():
@@ -351,6 +393,7 @@ def _check_connection(base_url: str, api_key: str) -> None:
 
 # --------------------------------------------------------------------------- #
 # honcho doctor
+
 
 def _auth_mode_detail(config: CLIConfig) -> str:
     """Human summary of which credential the CLI will use."""
@@ -374,11 +417,10 @@ def doctor(
 ) -> None:
     """Verify config and connectivity. Scope with -w / -p to check workspace, peer, and queue health."""
 
-
     if json_output:
         set_json_mode(True)
 
-    checks: list[dict] = []
+    checks: list[dict[str, Any]] = []
 
     def _add(name: str, ok: bool, detail: str = "") -> None:
         checks.append({"check": name, "ok": ok, "detail": detail})
@@ -399,15 +441,22 @@ def doctor(
         maybe_refresh_token(config)
     key = config.resolved_api_key()
 
-    _add("Config file", CONFIG_FILE.exists(),
-         str(CONFIG_FILE) if CONFIG_FILE.exists() else f"{CONFIG_FILE} not found")
+    _add(
+        "Config file",
+        CONFIG_FILE.exists(),
+        str(CONFIG_FILE) if CONFIG_FILE.exists() else f"{CONFIG_FILE} not found",
+    )
     _add("Credentials configured", bool(key), _auth_mode_detail(config))
 
     if config.base_url and key:
         connected, detail = _test_connection(config.base_url, key)
         _add("API connectivity", connected, detail)
         if connected:
-            _add("Experimental features", True, _experimental_features(config.base_url, key))
+            _add(
+                "Experimental features",
+                True,
+                _experimental_features(config.base_url, key),
+            )
     else:
         _add("API connectivity", False, "skipped — no base_url or credentials")
 
@@ -415,8 +464,6 @@ def doctor(
     ws_ok, client = False, None
     if config.workspace_id and key:
         try:
-
-
             client = Honcho(
                 base_url=config.base_url,
                 api_key=key,
@@ -428,10 +475,14 @@ def doctor(
             _add("Workspace reachable", True, config.workspace_id)
         except Exception as e:
             _add("Workspace reachable", False, f"{config.workspace_id}: {e}")
-        if ws_ok:
+        if ws_ok and client is not None:
             try:
                 q = client.queue_status()
-                _add("Queue health", True, f"{q.completed_work_units}/{q.total_work_units} completed, {q.pending_work_units} pending")
+                _add(
+                    "Queue health",
+                    True,
+                    f"{q.completed_work_units}/{q.total_work_units} completed, {getattr(q, 'failed_work_units', 0)} failed, {q.pending_work_units} pending",
+                )
             except Exception:
                 _add("Queue health", True, "endpoint not available (non-critical)")
 
@@ -451,8 +502,14 @@ def doctor(
     if use_json():
         print_result({"checks": checks, "passed": passed, "total": total})
     else:
-        color = BRAND if passed == total else ("yellow" if passed > total // 2 else "red")
-        hint = "" if config.workspace_id else "  [dim](pass -w / -p to include workspace, peer, queue checks)[/dim]"
+        color = (
+            BRAND if passed == total else ("yellow" if passed > total // 2 else "red")
+        )
+        hint = (
+            ""
+            if config.workspace_id
+            else "  [dim](pass -w / -p to include workspace, peer, queue checks)[/dim]"
+        )
         _console.print(f"\n  [{color}]{passed}/{total}[/{color}] checks passed{hint}\n")
 
     # Config file + API connectivity are hard requirements.
