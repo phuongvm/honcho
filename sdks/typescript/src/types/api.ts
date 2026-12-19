@@ -64,7 +64,7 @@ export interface PeerResponse {
   created_at: string
   /**
    * In an auto workspace, the ID of the peer this peer was linked into as the
-   * same person; null for every other peer. Absent on servers that predate it.
+   * same peer; null for every other peer. Absent on servers that predate it.
    */
   merged_into?: string | null
 }
@@ -95,6 +95,12 @@ export interface PeerChatParams {
   reasoning_level?: 'minimal' | 'low' | 'medium' | 'high' | 'max'
   response_format?: Record<string, unknown>
   include_evidence?: boolean
+  /**
+   * The time the question is asked from, as an ISO 8601 string. The answer
+   * treats its date as today. A time without a timezone is UTC; omitted means
+   * the current time. It does not limit which messages or conclusions are read.
+   */
+  as_of?: string
 }
 
 /** A conclusion the dialectic read while answering. */
@@ -222,6 +228,12 @@ export interface WorkspaceChatParams {
   response_format?: Record<string, unknown>
   scope?: string | string[]
   include_evidence?: boolean
+  /**
+   * The time the question is asked from, as an ISO 8601 string. The answer
+   * treats its date as today. A time without a timezone is UTC; omitted means
+   * the current time. It does not limit which messages or conclusions are read.
+   */
+  as_of?: string
 }
 
 export interface WorkspaceChatResponse {
@@ -406,6 +418,82 @@ export interface MessageResponse {
   metadata: Record<string, unknown>
   created_at: string
   token_count: number
+  /**
+   * The write receipt of the background work this message's write queued.
+   * Set only in the response to the write that created the message; null on
+   * messages read any other way, and absent from servers that predate receipts.
+   */
+  receipt_id?: string | null
+}
+
+// =============================================================================
+// Write Receipt Types
+// =============================================================================
+
+/** Raw API response for one entry of a write receipt (snake_case). */
+export interface WriteReceiptEntryResponse {
+  kind: 'representation' | 'summary_short' | 'summary_long'
+  observer?: string | null
+  observed?: string | null
+  status: 'pending' | 'applied' | 'failed' | 'cancelled'
+  error?: string | null
+  completed_at?: string | null
+  erased: boolean
+}
+
+/** Raw API response for a write receipt (snake_case). */
+export interface WriteReceiptResponse {
+  id: string
+  created_at: string
+  status: 'pending' | 'applied' | 'failed' | 'erased'
+  entries: WriteReceiptEntryResponse[]
+}
+
+/**
+ * One thing a message write's queued work covers, and how it ended.
+ */
+export interface WriteReceiptEntry {
+  /**
+   * A representation (one observer of one observed peer), or one tier of the
+   * session summary.
+   */
+  kind: 'representation' | 'summary_short' | 'summary_long'
+  /** The observing peer, for a representation; null for a summary. */
+  observer: string | null
+  /** The observed peer, for a representation; null for a summary. */
+  observed: string | null
+  /**
+   * `pending` until the work ends; `applied` once its result is stored (not
+   * necessarily searchable yet); `failed` if it ended without one.
+   */
+  status: 'pending' | 'applied' | 'failed' | 'cancelled'
+  /** The type of failure, without its details. */
+  error: string | null
+  /** ISO 8601 timestamp for when the work ended. */
+  completedAt: string | null
+  /** The session was deleted; the entry will not change again. */
+  erased: boolean
+}
+
+/**
+ * What a message write's queued background work covers, and how it ended.
+ *
+ * Every message one write creates carries the same `receiptId`. Read the
+ * receipt with `session.getReceipt()`, or wait for it with
+ * `session.waitForReceipt()`.
+ */
+export interface WriteReceipt {
+  id: string
+  /** ISO 8601 timestamp for when the write was made. */
+  createdAt: string
+  /**
+   * `erased` if the session was deleted; otherwise `pending` while any entry
+   * is pending, `failed` if any entry failed, else `applied`. `applied` means
+   * stored, not necessarily searchable yet. A write that queued nothing reads
+   * `applied`, with no entries.
+   */
+  status: 'pending' | 'applied' | 'failed' | 'erased'
+  entries: WriteReceiptEntry[]
 }
 
 export interface MessageCreateParams {
@@ -644,15 +732,17 @@ export interface IngestStatusResponse {
     deferred: number
     pending: number
     queued: number
+    derived?: number
+    failed?: number
     deleted?: number
     held?: number
     discarded?: number
   }
   deferred_tokens: number
   held_tokens?: number
-  people: number
-  people_not_modeled: number
-  people_held?: number
+  peers: number
+  peers_not_modeled: number
+  peers_held?: number
   sessions: number
   sessions_not_modeled: number
   sessions_being_deleted?: number
@@ -704,7 +794,7 @@ export interface IngestAccountResponse {
   display_name?: string | null
 }
 
-export interface IngestPersonResponse {
+export interface IngestPeerResponse {
   peer_id: string
   display_name?: string | null
   accounts: IngestAccountResponse[]
@@ -726,6 +816,8 @@ export interface IngestSessionResponse {
 export interface IngestStatus {
   /**
    * Records by derivation state: `deferred` waits for `ingestDerive()`;
+   * `queued` is being derived, `derived` finished and `failed` finished with
+   * some of its work failed (failed work isn't retried);
    * `deleted` counts tombstones, records the source deleted; `held` waits for
    * review, from accounts first seen after the dry run; `discarded` came from
    * accounts a person discarded and is never written.
@@ -734,6 +826,8 @@ export interface IngestStatus {
     deferred: number
     pending: number
     queued: number
+    derived: number
+    failed: number
     deleted: number
     held: number
     discarded: number
@@ -743,14 +837,14 @@ export interface IngestStatus {
   /** Tokens in the messages of held records. */
   heldTokens: number
   /** Peers created for imported accounts. */
-  people: number
+  peers: number
   /** Of those, peers with `observeMe` off: nothing is derived about them. */
-  peopleNotModeled: number
+  peersNotModeled: number
   /**
-   * Of those, people with accounts held for review: `ingestLink()`,
+   * Of those, peers with accounts held for review: `ingestLink()`,
    * `ingestRelease()` or `ingestDiscard()` them.
    */
-  peopleHeld: number
+  peersHeld: number
   /** Sessions created for imported containers. */
   sessions: number
   /** Of those, sessions whose reasoning is off. */
@@ -800,7 +894,7 @@ export interface IngestAccount {
 }
 
 /** A peer created for imported accounts. */
-export interface IngestPerson {
+export interface IngestPeer {
   peerId: string
   /** The first account's display name. */
   displayName?: string
@@ -843,20 +937,20 @@ export interface IngestUnlinkResponse {
 
 /** What `ingestRelease()` or `ingestDiscard()` did. */
 export interface IngestHoldResult {
-  /** The people it applied to. */
+  /** The peers it applied to. */
   peers: string[]
   /** Held records written (a release) or dropped (a discard). */
   records: number
 }
 
-/** The kept person and every account that now maps to it. */
+/** The kept peer and every account that now maps to it. */
 export interface IngestLinkResult {
   peerId: string
-  /** The people linked into it. */
+  /** The peers linked into it. */
   merged: string[]
   accounts: IngestAccount[]
   /**
-   * Stored records that now have the kept person as author: during the dry
+   * Stored records that now have the kept peer as author: during the dry
    * run, a link moves them instead of waiting for the next import.
    */
   movedRecords: number
@@ -864,11 +958,11 @@ export interface IngestLinkResult {
   sessions: string[]
 }
 
-/** The person a linked account maps to again. */
+/** The peer a linked account maps to again. */
 export interface IngestUnlinkResult {
   peerId: string
   account: IngestAccount
-  /** Stored records that went back to the account's person during the dry run. */
+  /** Stored records that went back to the account's peer during the dry run. */
   movedRecords: number
   /** Sessions whose members changed. */
   sessions: string[]
@@ -915,7 +1009,7 @@ export interface IngestSuggestionAccount {
   id?: string
   displayName?: string
   handle?: string
-  /** The person it maps to now; undefined if it's gone. */
+  /** The peer it maps to now; undefined if it's gone. */
   peerId?: string
   /** Records it had written when the suggestion was made. */
   records: number
@@ -932,7 +1026,7 @@ export interface IngestSuggestionSession {
 }
 
 /**
- * `open`: waiting. `applied`: the organizer linked the accounts and no person
+ * `open`: waiting. `applied`: the organizer linked the accounts and no peer
  * has confirmed it; accepting confirms it, undoing takes it back. `accepted`:
  * a person did. `dismissed`: a person said no, and the organizer won't apply it.
  */
@@ -971,7 +1065,7 @@ export interface IngestSuggestion {
   /** For `same_person`: the two accounts map to one person now, however it happened. */
   linked: boolean
   /**
-   * For `bot`: the account's person isn't modeled now. For `noisy_session`:
+   * For `bot`: the account's peer isn't modeled now. For `noisy_session`:
    * the session isn't reasoned about now.
    */
   excluded: boolean
@@ -1047,14 +1141,14 @@ export interface IngestDecision {
   action: IngestDecisionAction
   /** Who decided: the organizer, or a person through the API. */
   actor: 'organizer' | 'person'
-  /** For a link, the person kept; for an unlink or an undo, the person kept before. */
+  /** For a link, the peer kept; for an unlink or an undo, the peer kept before. */
   peerId?: string
   /**
-   * For a link, the people merged into `peerId`; for an unlink or an undo,
-   * the people given their accounts back.
+   * For a link, the peers merged into `peerId`; for an unlink or an undo,
+   * the peers given their accounts back.
    */
   merged: string[]
-  /** The accounts it was about, each with the person it mapped to when decided. */
+  /** The accounts it was about, each with the peer it mapped to when decided. */
   accounts: IngestSuggestionAccount[]
   confidence?: 'high' | 'low'
   score?: number

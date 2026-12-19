@@ -21,8 +21,10 @@ Example:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import time
 import warnings
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from datetime import datetime
@@ -40,10 +42,7 @@ from .api_types import (
     IngestEstimateResponse,
     IngestHoldResult,
     IngestLinkResponse,
-    IngestSuggestion,
-    IngestSuggestionAccepted,
-    IngestSuggestionUndone,
-    IngestPerson,
+    IngestPeer,
     IngestRecord,
     IngestRecordDelete,
     IngestRecordResult,
@@ -51,6 +50,9 @@ from .api_types import (
     IngestResponse,
     IngestSession,
     IngestStatusResponse,
+    IngestSuggestion,
+    IngestSuggestionAccepted,
+    IngestSuggestionUndone,
     IngestSyncSource,
     IngestSyncState,
     IngestUnlinkResponse,
@@ -70,6 +72,7 @@ from .api_types import (
     SessionResponse,
     WorkspaceConfiguration,
     WorkspaceResponse,
+    WriteReceipt,
 )
 from .base import PeerBase, ScopeBase, SessionBase
 from .conclusions import (
@@ -113,7 +116,11 @@ from .peer import (
     serialize_response_format,
 )
 from .scope import Scope
-from .session import Session
+from .session import (
+    RECEIPT_POLL_INITIAL_SECONDS,
+    RECEIPT_POLL_MAX_SECONDS,
+    Session,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -668,6 +675,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
         response_format: type[BaseModel] | dict[str, Any] | None = None,
         scope: str | list[str] | None = None,
         include_evidence: bool = False,
+        as_of: datetime | None = None,
     ) -> ChatResponse[Any] | BaseModel | str | None:
         """Query the entire workspace asynchronously (see Honcho.chat)."""
         await self._honcho._ensure_workspace_async()
@@ -684,6 +692,8 @@ class HonchoAio(AsyncMetadataConfigMixin):
             body["response_format"] = response_format_schema
         if include_evidence:
             body["include_evidence"] = True
+        if as_of is not None:
+            body["as_of"] = as_of.isoformat()
 
         data = await self._honcho._async_http_client.post(
             routes.workspace_chat(self._honcho.workspace_id),
@@ -702,6 +712,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
         response_format: type[BaseModel] | dict[str, Any] | None = None,
         scope: str | list[str] | None = None,
         include_evidence: bool = False,
+        as_of: datetime | None = None,
     ) -> AsyncDialecticStreamResponse:
         """Streaming variant of :meth:`chat` (async).
 
@@ -722,6 +733,8 @@ class HonchoAio(AsyncMetadataConfigMixin):
             body["response_format"] = response_format_schema
         if include_evidence:
             body["include_evidence"] = True
+        if as_of is not None:
+            body["as_of"] = as_of.isoformat()
 
         # The parser holds the evidence that arrives on the final event, so it
         # has to outlive the generator that drains the stream.
@@ -858,7 +871,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
                 return IngestDeriveResponse(pending=released, remaining=step.remaining)
 
     async def ingest_link(self, peers: Sequence[str | PeerBase]) -> IngestLinkResponse:
-        """Link imported people into one, asynchronously. See `Honcho.ingest_link`.
+        """Link imported peers into one, asynchronously. See `Honcho.ingest_link`.
 
         Experimental: ingest may change or stop working without notice.
         """
@@ -870,7 +883,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
         )
 
     async def ingest_release(self, peers: Sequence[str | PeerBase]) -> IngestHoldResult:
-        """Release people whose accounts were held for review, asynchronously.
+        """Release peers whose accounts were held for review, asynchronously.
         See `Honcho.ingest_release`.
 
         Experimental: ingest may change or stop working without notice.
@@ -883,7 +896,7 @@ class HonchoAio(AsyncMetadataConfigMixin):
         )
 
     async def ingest_discard(self, peers: Sequence[str | PeerBase]) -> IngestHoldResult:
-        """Discard people whose accounts were held for review, asynchronously.
+        """Discard peers whose accounts were held for review, asynchronously.
         See `Honcho.ingest_discard`.
 
         Experimental: ingest may change or stop working without notice.
@@ -1042,36 +1055,45 @@ class HonchoAio(AsyncMetadataConfigMixin):
         )
         return bool(data.get("forgotten"))
 
-    async def ingest_people(
-        self, *, page: int = 1, size: int = 50
-    ) -> AsyncPage[IngestPerson, IngestPerson]:
+    async def ingest_peers(
+        self,
+        *,
+        page: int = 1,
+        size: int = 50,
+        since: datetime | None = None,
+        until: datetime | None = None,
+    ) -> AsyncPage[IngestPeer, IngestPeer]:
         """The peers created for imported accounts, asynchronously.
 
         Experimental: ingest may change or stop working without notice.
 
-        See `Honcho.ingest_people`.
+        See `Honcho.ingest_peers`.
         """
+
+        window = {
+            key: value.isoformat()
+            for key, value in (("since", since), ("until", until))
+            if value is not None
+        }
 
         async def fetch(next_page: int) -> dict[str, Any]:
             return await self._honcho._async_http_client.get(
-                routes.workspace_ingest_people(self._honcho.workspace_id),
-                query={"page": next_page, "size": size},
+                routes.workspace_ingest_peers(self._honcho.workspace_id),
+                query={"page": next_page, "size": size, **window},
             )
 
         async def fetch_cursor(cursor: str) -> dict[str, Any]:
             return await self._honcho._async_http_client.get(
-                routes.workspace_ingest_people(self._honcho.workspace_id),
-                query={"cursor": cursor, "size": size},
+                routes.workspace_ingest_peers(self._honcho.workspace_id),
+                query={"cursor": cursor, "size": size, **window},
             )
 
-        async def fetch_next(next_page: int) -> AsyncPage[IngestPerson, IngestPerson]:
+        async def fetch_next(next_page: int) -> AsyncPage[IngestPeer, IngestPeer]:
             return AsyncPage(
-                await fetch(next_page), IngestPerson, None, fetch_next, fetch_cursor
+                await fetch(next_page), IngestPeer, None, fetch_next, fetch_cursor
             )
 
-        return AsyncPage(
-            await fetch(page), IngestPerson, None, fetch_next, fetch_cursor
-        )
+        return AsyncPage(await fetch(page), IngestPeer, None, fetch_next, fetch_cursor)
 
     async def ingest_refresh_suggestions(self) -> bool:
         """Queue a refresh of the suggested links, asynchronously.
@@ -1444,6 +1466,7 @@ class PeerAio(AsyncMetadataConfigMixin):
         | None = None,
         response_format: type[TResponseFormat],
         include_evidence: Literal[False] = False,
+        as_of: datetime | None = None,
         timeout: float | None = None,
     ) -> TResponseFormat | None: ...
 
@@ -1460,6 +1483,7 @@ class PeerAio(AsyncMetadataConfigMixin):
         | None = None,
         response_format: type[TResponseFormat],
         include_evidence: Literal[True],
+        as_of: datetime | None = None,
         timeout: float | None = None,
     ) -> ChatResponse[TResponseFormat]: ...
 
@@ -1476,6 +1500,7 @@ class PeerAio(AsyncMetadataConfigMixin):
         | None = None,
         response_format: dict[str, Any] | None = None,
         include_evidence: Literal[True],
+        as_of: datetime | None = None,
         timeout: float | None = None,
     ) -> ChatResponse[str]: ...
 
@@ -1492,6 +1517,7 @@ class PeerAio(AsyncMetadataConfigMixin):
         | None = None,
         response_format: dict[str, Any] | None = None,
         include_evidence: Literal[False] = False,
+        as_of: datetime | None = None,
         timeout: float | None = None,
     ) -> str | None: ...
 
@@ -1508,6 +1534,7 @@ class PeerAio(AsyncMetadataConfigMixin):
         | None = None,
         response_format: type[BaseModel] | dict[str, Any] | None = None,
         include_evidence: bool = False,
+        as_of: datetime | None = None,
         timeout: float | None = Field(
             None, gt=0, description="Timeout in seconds for this chat request"
         ),
@@ -1542,6 +1569,8 @@ class PeerAio(AsyncMetadataConfigMixin):
             body["response_format"] = response_format_schema
         if include_evidence:
             body["include_evidence"] = True
+        if as_of is not None:
+            body["as_of"] = as_of.isoformat()
 
         data = await self._peer._honcho._async_http_client.post(
             routes.peer_chat(self._peer.workspace_id, self._peer.id),
@@ -1563,6 +1592,7 @@ class PeerAio(AsyncMetadataConfigMixin):
         | None = None,
         response_format: type[BaseModel] | dict[str, Any] | None = None,
         include_evidence: bool = False,
+        as_of: datetime | None = None,
     ) -> AsyncDialecticStreamResponse:
         """Query the peer's representation with streaming asynchronously.
 
@@ -1592,6 +1622,8 @@ class PeerAio(AsyncMetadataConfigMixin):
             body["response_format"] = response_format_schema
         if include_evidence:
             body["include_evidence"] = True
+        if as_of is not None:
+            body["as_of"] = as_of.isoformat()
 
         # The parser holds the evidence that arrives on the final event, so it
         # has to outlive the generator that drains the stream.
@@ -2424,6 +2456,42 @@ class SessionAio(AsyncMetadataConfigMixin):
             query=query,
         )
         return QueueStatusResponse.model_validate(data)
+
+    async def get_receipt(self, receipt_id: str) -> WriteReceipt:
+        """Get the write receipt of a message write in this session asynchronously.
+
+        Args:
+            receipt_id: The receipt's ID, from a message the write returned
+
+        Raises:
+            NotFoundError: No such receipt in this session, or it has expired
+        """
+        await self._session._honcho._ensure_workspace_async()
+        data = await self._session._honcho._async_http_client.get(
+            routes.session_receipt(
+                self._session.workspace_id, self._session.id, receipt_id
+            )
+        )
+        return WriteReceipt.model_validate(data)
+
+    async def wait_for_receipt(
+        self, receipt_id: str, timeout: float = 60.0
+    ) -> WriteReceipt:
+        """Wait until a write's background work has ended, asynchronously.
+
+        Same as Session.wait_for_receipt: polls until the status is no longer
+        ``pending`` and returns the last receipt read, still ``pending`` if the
+        timeout passed first.
+        """
+        deadline = time.monotonic() + timeout
+        delay = RECEIPT_POLL_INITIAL_SECONDS
+        while True:
+            receipt = await self.get_receipt(receipt_id)
+            remaining = deadline - time.monotonic()
+            if receipt.status != "pending" or remaining <= 0:
+                return receipt
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 2, RECEIPT_POLL_MAX_SECONDS)
 
     async def get_message(self, message_id: str) -> Message:
         """Get a single message by ID from this session asynchronously.

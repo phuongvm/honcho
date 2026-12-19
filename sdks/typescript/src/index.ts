@@ -78,7 +78,7 @@ export type {
   IngestEstimateTotals,
   IngestHoldResult,
   IngestLinkResult,
-  IngestPerson,
+  IngestPeer,
   IngestRecordResult,
   IngestResult,
   IngestSession,
@@ -112,6 +112,10 @@ export type {
   TotalKind,
   WorkspaceChatResponse,
   WorkspaceResponse,
+  WriteReceipt,
+  WriteReceiptEntry,
+  WriteReceiptEntryResponse,
+  WriteReceiptResponse,
 } from './types/api'
 
 // Export validation types for advanced usage

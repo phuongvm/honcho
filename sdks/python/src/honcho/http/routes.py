@@ -64,8 +64,8 @@ def workspace_ingest_status(workspace_id: str) -> str:
     return f"/{API_VERSION}/workspaces/{workspace_id}/ingest/status"
 
 
-def workspace_ingest_people(workspace_id: str) -> str:
-    return f"/{API_VERSION}/workspaces/{workspace_id}/ingest/people"
+def workspace_ingest_peers(workspace_id: str) -> str:
+    return f"/{API_VERSION}/workspaces/{workspace_id}/ingest/peers"
 
 
 def workspace_ingest_sessions(workspace_id: str) -> str:
@@ -174,6 +174,13 @@ def session_context(workspace_id: str, session_id: str) -> str:
 
 def session_summaries(workspace_id: str, session_id: str) -> str:
     return f"/{API_VERSION}/workspaces/{workspace_id}/sessions/{session_id}/summaries"
+
+
+def session_receipt(workspace_id: str, session_id: str, receipt_id: str) -> str:
+    return (
+        f"/{API_VERSION}/workspaces/{workspace_id}/sessions/{session_id}"
+        f"/receipts/{receipt_id}"
+    )
 
 
 def session_search(workspace_id: str, session_id: str) -> str:

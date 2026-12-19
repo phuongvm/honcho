@@ -393,7 +393,7 @@ class Peer(PeerBase):
         validation_alias=AliasPath("internal_metadata", "ingest", "merged_into"),
         description=(
             "Experimental. In an auto workspace, the ID of the peer this peer "
-            "was linked into as the same person: its imported records and session memberships "
+            "was linked into as the same peer: its imported records and session memberships "
             "moved there, and ingest refuses records sent to this peer's ID. "
             "Null for every other peer."
         ),
@@ -547,10 +547,61 @@ class Message(MessageBase):
     created_at: datetime.datetime
     workspace_name: str = Field(serialization_alias="workspace_id")
     token_count: int
+    receipt_id: str | None = Field(
+        default=None,
+        description="The write receipt of the background work this message's "
+        + "write queued, read at GET /sessions/{session_id}/receipts/{receipt_id}. "
+        + "Set only in the response to the write that created the message.",
+    )
 
     model_config = ConfigDict(  # pyright: ignore
         from_attributes=True, populate_by_name=True
     )
+
+
+WriteReceiptStatus = Literal["pending", "applied", "failed", "erased"]
+
+
+class WriteReceiptEntry(BaseModel):
+    """One thing a write's queued work covers, and how it ended."""
+
+    kind: Literal["representation", "summary_short", "summary_long"] = Field(
+        ...,
+        description="A representation (one observer of one observed peer), or "
+        + "one tier of the session summary",
+    )
+    observer: str | None = Field(
+        default=None, description="The observing peer, for a representation"
+    )
+    observed: str | None = Field(
+        default=None, description="The observed peer, for a representation"
+    )
+    status: Literal["pending", "applied", "failed", "cancelled"] = Field(
+        ...,
+        description="pending until the work ends; applied once its result is "
+        + "stored (not necessarily searchable yet); failed if it ended without one",
+    )
+    error: str | None = Field(
+        default=None, description="The type of failure, without its details"
+    )
+    completed_at: datetime.datetime | None = None
+    erased: bool = Field(
+        ..., description="The session was deleted; the entry will not change again"
+    )
+
+
+class WriteReceipt(BaseModel):
+    """What a message write's queued background work covers, and how it ended."""
+
+    id: str
+    created_at: datetime.datetime
+    status: WriteReceiptStatus = Field(
+        ...,
+        description="erased if the session was deleted; otherwise pending while "
+        + "any entry is, failed if any entry failed, else applied (also when the "
+        + "write queued nothing)",
+    )
+    entries: list[WriteReceiptEntry]
 
 
 class MessageBatchCreate(BaseModel):
@@ -606,17 +657,17 @@ _Email = Annotated[str | None, BeforeValidator(_email_or_none)]
 
 
 class IngestParticipant(BaseModel):
-    """A person on a record. The `id` is what connects them across records."""
+    """An account on a record. The `id` is what connects it across records."""
 
     id: _ExternalId | None = Field(
-        default=None, description="The person's ID in the source, if it has one"
+        default=None, description="The account's ID in the source, if it has one"
     )
-    name: _DisplayName = Field(..., description="The person's display name")
+    name: _DisplayName = Field(..., description="The account's display name")
     handle: _DisplayName | None = Field(
         default=None,
         description="The account's username in the source, unique there: a GitHub"
         + " login, a Discord username. Used only to suggest which accounts are one"
-        + " person.",
+        + " peer.",
     )
     aliases: list[_DisplayName] = Field(
         default_factory=list,
@@ -842,7 +893,18 @@ class IngestRecordCounts(BaseModel):
         ..., description="Stored, waiting for POST /ingest/derive to release them"
     )
     pending: int = Field(..., description="Released, about to be queued")
-    queued: int = Field(..., description="Queued for derivation, or derived")
+    queued: int = Field(..., description="Queued, their derivation not yet finished")
+    derived: int = Field(
+        default=0,
+        description="Derived: the work their release queued has finished. Also"
+        + " records whose write receipt retention deleted"
+        + " (`DERIVER_RECEIPT_RETENTION_SECONDS`), finished or not",
+    )
+    failed: int = Field(
+        default=0,
+        description="Some of their derivation failed, and isn't retried. Other"
+        + " work for the same records may still be running",
+    )
     deleted: int = Field(
         default=0,
         description="Tombstones: records the source deleted, kept so they don't"
@@ -851,7 +913,7 @@ class IngestRecordCounts(BaseModel):
     held: int = Field(
         default=0,
         description="From accounts first seen after the dry run, waiting for review:"
-        + " written once the person is linked or released",
+        + " written once the peer is linked or released",
     )
     discarded: int = Field(
         default=0, description="From accounts a person discarded: never written"
@@ -917,13 +979,13 @@ class IngestStatus(BaseModel):
     held_tokens: int = Field(
         default=0, description="Tokens in the messages of held records"
     )
-    people: int = Field(..., description="Peers created for imported accounts")
-    people_held: int = Field(
+    peers: int = Field(..., description="Peers created for imported accounts")
+    peers_held: int = Field(
         default=0,
-        description="Of those, people with accounts held for review: link, release"
+        description="Of those, peers with accounts held for review: link, release"
         + " or discard them (POST /ingest/link, /ingest/release, /ingest/discard)",
     )
-    people_not_modeled: int = Field(
+    peers_not_modeled: int = Field(
         ...,
         description="Of those, peers with `observe_me` off: nothing is derived"
         + " about them",
@@ -962,7 +1024,7 @@ class IngestAccount(BaseModel):
     )
 
 
-class IngestPerson(BaseModel):
+class IngestPeer(BaseModel):
     """A peer created for imported accounts."""
 
     peer_id: str
@@ -1003,7 +1065,7 @@ class IngestSessionSummary(BaseModel):
 
 
 class IngestLink(BaseModel):
-    """People to link into one: the first is kept."""
+    """Peers to link into one: the first is kept."""
 
     peers: list[
         Annotated[
@@ -1018,8 +1080,8 @@ class IngestLink(BaseModel):
     )
 
 
-class IngestPeople(BaseModel):
-    """People whose held accounts to release or discard."""
+class IngestPeers(BaseModel):
+    """Peers whose held accounts to release or discard."""
 
     peers: list[
         Annotated[
@@ -1031,7 +1093,7 @@ class IngestPeople(BaseModel):
 class IngestHoldResult(BaseModel):
     """What a release or a discard did."""
 
-    peers: list[str] = Field(..., description="The people it applied to")
+    peers: list[str] = Field(..., description="The peers it applied to")
     records: int = Field(
         ...,
         description="Held records written (a release) or dropped (a discard)",
@@ -1039,21 +1101,21 @@ class IngestHoldResult(BaseModel):
 
 
 class IngestLinkResult(BaseModel):
-    """The kept person and every account that now maps to it."""
+    """The kept peer and every account that now maps to it."""
 
     peer_id: str
-    merged: list[str] = Field(..., description="The people linked into it")
+    merged: list[str] = Field(..., description="The peers linked into it")
     accounts: list[IngestAccount]
     moved_records: int = Field(
         default=0,
-        description="Stored records that now have the kept person as author:"
-        + " during the dry run, a link moves the merged people's records instead"
+        description="Stored records that now have the kept peer as author:"
+        + " during the dry run, a link moves the merged peers' records instead"
         + " of waiting for the next import",
     )
     sessions: list[str] = Field(
         default_factory=list,
-        description="Sessions whose members changed: the kept person took the"
-        + " merged people's places",
+        description="Sessions whose members changed: the kept peer took the"
+        + " merged peers' places",
     )
 
 
@@ -1066,22 +1128,22 @@ class IngestAccountRef(BaseModel):
 
 
 class IngestUnlink(BaseModel):
-    """An account to take back out of the person it was linked into."""
+    """An account to take back out of the peer it was linked into."""
 
     peer: str = Field(
-        ..., min_length=1, max_length=512, description="The person it was linked into"
+        ..., min_length=1, max_length=512, description="The peer it was linked into"
     )
     account: IngestAccountRef
 
 
 class IngestUnlinkResult(BaseModel):
-    """The person the account maps to again."""
+    """The peer the account maps to again."""
 
     peer_id: str
     account: IngestAccount
     moved_records: int = Field(
         default=0,
-        description="Stored records that went back to the account's person:"
+        description="Stored records that went back to the account's peer:"
         + " during the dry run, an unlink moves them instead of waiting for the"
         + " next import",
     )
@@ -1104,7 +1166,7 @@ class IngestSuggestionAccount(BaseModel):
         default=None, description="Its username in the source, when the source sent one"
     )
     peer_id: str | None = Field(
-        default=None, description="The person it maps to now; null if it's gone"
+        default=None, description="The peer it maps to now; null if it's gone"
     )
     records: int = Field(
         ..., description="Records it had written when the suggestion was made"
@@ -1184,7 +1246,7 @@ class IngestSuggestion(BaseModel):
     )
     excluded: bool = Field(
         default=False,
-        description="For `bot`: the account's person isn't modeled now. For"
+        description="For `bot`: the account's peer isn't modeled now. For"
         + " `noisy_session`: the session isn't reasoned about now",
     )
     keeps: str | None = Field(
@@ -1255,7 +1317,7 @@ class IngestDecision(BaseModel):
         description="What was decided. `promoted` and `dropped` are a refresh's:"
         + " a suggestion that rose to `high`, or one that fell back to `low`, was"
         + " withdrawn while `high`, or (an applied link) was taken back."
-        + " `released` and `discarded` are about a person whose accounts were"
+        + " `released` and `discarded` are about a peer whose accounts were"
         + " held for review:"
         + " their records were written, or dropped",
     )
@@ -1264,13 +1326,13 @@ class IngestDecision(BaseModel):
     )
     peer_id: str | None = Field(
         default=None,
-        description="For a link, the person kept; for an unlink or an undo, the"
-        + " person kept before",
+        description="For a link, the peer kept; for an unlink or an undo, the"
+        + " peer kept before",
     )
     merged: list[str] = Field(
         default_factory=list,
-        description="For a link, the people merged into `peer_id`; for an unlink or"
-        + " an undo, the people given their accounts back",
+        description="For a link, the peers merged into `peer_id`; for an unlink or"
+        + " an undo, the peers given their accounts back",
     )
     accounts: list[IngestSuggestionAccount] = Field(
         ..., description="The accounts it was about, as they were when decided"
@@ -1922,6 +1984,15 @@ _INCLUDE_EVIDENCE_DESCRIPTION = (
 )
 
 
+_AS_OF_DESCRIPTION = (
+    "The time the question is asked from. The answer treats its date as today, "
+    "so 'this week' or 'the most recent' count back from it: use it when the "
+    "workspace's data is from the past, or to replay a question asked earlier. "
+    "A time without a timezone is UTC. Defaults to the current time. It does not "
+    "limit which messages or conclusions are read."
+)
+
+
 class DialecticOptions(BaseModel):
     session_id: str | None = Field(
         None, description="ID of the session to scope the representation to"
@@ -1988,6 +2059,9 @@ class DialecticOptions(BaseModel):
     include_evidence: bool = Field(
         default=False, description=_INCLUDE_EVIDENCE_DESCRIPTION
     )
+    as_of: datetime.datetime | None = Field(
+        default=None, description=_AS_OF_DESCRIPTION
+    )
 
 
 class WorkspaceChatOptions(BaseModel):
@@ -2032,6 +2106,9 @@ class WorkspaceChatOptions(BaseModel):
     )
     include_evidence: bool = Field(
         default=False, description=_INCLUDE_EVIDENCE_DESCRIPTION
+    )
+    as_of: datetime.datetime | None = Field(
+        default=None, description=_AS_OF_DESCRIPTION
     )
 
 
