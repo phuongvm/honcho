@@ -36,6 +36,7 @@ from src.config import settings
 from src.crud import graph as graph_crud
 from src.crud import ingest as ingest_crud
 from src.crud import ingest_estimate, ingest_link, ingest_status
+from src.crud import outline as outline_crud
 from src.crud.message import (
     _grep_messages_internal,  # pyright: ignore[reportPrivateUsage]
 )
@@ -139,6 +140,8 @@ def _seed(url: str) -> dict[str, str]:
                         observed="p",
                         workspace_name="w",
                         session_name="s",
+                        # No citations: its source messages come from this batch.
+                        internal_metadata={"message_ids": [messages[0].id]},
                     )
                     db.add(source)
                     db.flush()
@@ -294,6 +297,15 @@ async def _conclusions_by_source(db: AsyncSession, source_id: str) -> list[Any]:
 async def _child_observations(db: AsyncSession, source_id: str) -> list[Any]:
     stmt = crud.get_child_observations("w", source_id)
     return [d.content for d in (await db.execute(stmt)).scalars()]
+
+
+async def _conclusion_source_messages(db: AsyncSession, source_id: str) -> list[Any]:
+    resolved = await crud.get_conclusion_source_messages(
+        db, "w", observer="p", observed="p", conclusion_ids=[source_id]
+    )
+    # The seeded conclusion has no citations, so this also runs the batch lookup.
+    assert [len(r.message_ids) for r in resolved] == [1]
+    return [r.content for r in resolved]
 
 
 async def _semantic_message_search(db: AsyncSession, _source_id: str) -> list[Any]:
@@ -459,10 +471,28 @@ async def _workspace_chat_overview(db: AsyncSession, _source_id: str) -> list[An
     ]
 
 
+async def _workspace_outline(db: AsyncSession, _source_id: str) -> list[Any]:
+    now = datetime.datetime.now(datetime.UTC)
+    read = [
+        await outline_crud.get_outline_rows(db, "w", now=now, full=full)
+        for full in (False, True)
+    ]
+    # The two databases are seeded moments apart, so leave the times out.
+    return [
+        [
+            rows.totals.model_dump(),
+            [(p.id, p.session_count) for p in rows.peers],
+            [(s.id, s.peer_ids, s.peer_count, s.message_count) for s in rows.sessions],
+        ]
+        for rows in read
+    ]
+
+
 _CASES: dict[str, _Case] = {
     "session messages read": _session_messages,
     "conclusions read with a source filter": _conclusions_by_source,
     "reasoning chain read": _child_observations,
+    "conclusion source messages read": _conclusion_source_messages,
     "message_embeddings search": _semantic_message_search,
     "message grep": _message_grep,
     "message full-text search": _message_fulltext_search,
@@ -479,6 +509,7 @@ _CASES: dict[str, _Case] = {
     "conclusion graph read": _graph_read,
     "conclusion graph overview": _graph_overview,
     "workspace chat overview": _workspace_chat_overview,
+    "workspace outline": _workspace_outline,
 }
 
 

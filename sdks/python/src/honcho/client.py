@@ -46,6 +46,7 @@ from .api_types import (
     SessionPeerConfig,
     SessionResponse,
     WorkspaceConfiguration,
+    WorkspaceOutline,
     WorkspaceResponse,
 )
 from .base import PeerBase, ScopeBase, SessionBase
@@ -1101,6 +1102,39 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         data = self._http.get(routes.experimental())
         return [ExperimentalFeature.model_validate(f) for f in data]
 
+    def outline(self, *, full: bool = False) -> WorkspaceOutline:
+        """
+        Get an outline of this workspace: a short text map of who and what is in it.
+
+        ``outline().content`` is ready to put in an agent's prompt, so the agent
+        starts out knowing what it can look up. It lists the most recently active
+        peers, scopes and sessions in about 500 tokens, and counts the rest. The
+        same rows are returned as data. An outline holds IDs, counts and times,
+        never message content, and is made without an LLM call.
+
+        It names everyone in the workspace, so it needs a workspace or admin key,
+        and an agent that talks to your end users shouldn't be given it.
+
+        Args:
+            full: Return every peer, scope and session, with every participant and
+                exact times. This is for a person or a script: it can be far too
+                long for a prompt.
+
+        Returns:
+            The outline as text, the rows it shows, and totals for the workspace.
+
+        Raises:
+            NotFoundError: If the server is too old to have outlines.
+            UnprocessableEntityError: If ``full`` is set and the workspace has more
+                than 100,000 peers, sessions and scopes in total.
+        """
+        self._ensure_workspace()
+        data = self._http.get(
+            routes.workspace_outline(self.workspace_id),
+            query={"full": True} if full else None,
+        )
+        return WorkspaceOutline.model_validate(data)
+
     @validate_call(config=ConfigDict(arbitrary_types_allowed=True))
     def queue_status(
         self,
@@ -1444,6 +1478,7 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         size: int = 50,
         since: datetime.datetime | None = None,
         until: datetime.datetime | None = None,
+        held: bool = False,
     ) -> SyncPage[IngestPeer, IngestPeer]:
         """
         The peers created for imported accounts, most records first.
@@ -1459,7 +1494,8 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         ``messages`` counts only the records whose message is from that window,
         by the message's own time, and the peers are ranked by that count.
         Peers with none there are listed with 0. A time without an offset is
-        UTC.
+        UTC. With ``held``, only the peers with records held for review, each
+        with ``held_since``.
         """
 
         window = {
@@ -1467,6 +1503,8 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
             for key, value in (("since", since), ("until", until))
             if value is not None
         }
+        if held:
+            window["held"] = "true"
 
         def fetch(next_page: int) -> dict[str, Any]:
             return self._http.get(
@@ -1510,7 +1548,8 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
         status: Literal["open", "applied", "accepted", "dismissed"] | None = "open",
         confidence: Literal["high", "low"] | None = None,
         stage: Literal["rules", "model"] | None = None,
-        kind: Literal["same_person", "bot", "noisy_session"] | None = None,
+        kind: Literal["same_peer", "bot", "noisy_session"] | None = None,
+        include_linked: bool = False,
         page: int = 1,
         size: int = 50,
     ) -> SyncPage[IngestSuggestion, IngestSuggestion]:
@@ -1520,15 +1559,17 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
 
         Experimental: ingest may change or stop working without notice.
 
-        Each suggestion's ``kind`` says what it is: ``same_person`` (two
+        Each suggestion's ``kind`` says what it is: ``same_peer`` (two
         accounts that look like one person), ``bot`` (an account that looks
         like a bot its source didn't flag) or ``noisy_session`` (a session whose
         records come mostly from bots). During the dry run the organizer
-        applies ``high`` ``same_person`` suggestions on its own (``applied``)
+        applies ``high`` ``same_peer`` suggestions on its own (``applied``)
         unless the workspace's ``organizer.apply`` is false; the rest wait for
         ``ingest_accept_suggestion``. ``status=None`` lists every
         state; ``kind``, ``stage`` and ``confidence`` narrow it, such as
-        ``stage="model", confidence="high"``.
+        ``stage="model", confidence="high"``. An open ``same_peer`` suggestion
+        whose accounts are already one peer, through other links, leaves
+        nothing to decide and is left out unless ``include_linked`` is True.
         """
         query: dict[str, Any] = {"page": page, "size": size, "status": status or "all"}
         if confidence is not None:
@@ -1537,6 +1578,8 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
             query["stage"] = stage
         if kind is not None:
             query["kind"] = kind
+        if include_linked:
+            query["include_linked"] = "true"
 
         def fetch(next_page: int) -> dict[str, Any]:
             return self._http.get(
@@ -1557,14 +1600,14 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
 
         Experimental: ingest may change or stop working without notice.
 
-        For ``same_person`` it is ``ingest_link`` for the suggestion's two
+        For ``same_peer`` it is ``ingest_link`` for the suggestion's two
         peers, keeping the one in its ``keeps`` (or ``keep``): during the dry
         run their stored records move, and after it it is refused as a link is
         (``ConflictError``). Accepting an ``applied`` suggestion confirms it.
         For ``bot`` it turns
         ``observe_me`` off for the account's peer (``ConflictError`` when
         that peer holds other accounts too); for ``noisy_session`` it turns
-        reasoning off for the session. ``keep`` applies to ``same_person``
+        reasoning off for the session. ``keep`` applies to ``same_peer``
         only.
         """
         body: dict[str, Any] = {}
@@ -1598,7 +1641,7 @@ class Honcho(BaseModel, MetadataConfigMixin):  # pyright: ignore[reportUnsafeMul
 
     def ingest_undo_suggestion(self, suggestion_id: str) -> IngestSuggestionUndone:
         """
-        Take back the link an applied or accepted ``same_person`` suggestion made.
+        Take back the link an applied or accepted ``same_peer`` suggestion made.
 
         Experimental: ingest may change or stop working without notice.
 

@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 This package versions independently of the Honcho API, `@honcho-ai/sdk`, and host plugins.
 
+## [Unreleased]
+
+## [3.5.1] - 2026-12-23
+
+### Fixed
+
+- Read-only tools work with a read-only OAuth sign-in. Most of them failed with
+  "Access token scope 'read' cannot write", because the client behind them
+  get-or-created the workspace, peer or session before reading it (#1510)
+- Read-only tools other than `chat` no longer create the workspace, peer or
+  session they are asked about. A mistyped ID used to leave an empty one behind;
+  now `get_metadata` and `inspect_workspace` say it was not found, and other
+  tools return what the server says about an ID that doesn't exist. `chat` still
+  creates a missing peer, and its workspace, because the server does (#1510)
+
+### Added
+
+- `get_workspace_outline` returns a short text map of a workspace: its recently
+  active peers, scopes and sessions, with counts and times and no message
+  content. It takes about 500 tokens, so an agent can read it first to learn
+  which IDs to ask about. Needs a workspace or admin key and a Honcho server
+  with workspace outlines; on an older one the tool says to upgrade (#1792)
+
 ## [3.5.0] - 2026-12-14
 
 ### Added

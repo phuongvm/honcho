@@ -1,6 +1,7 @@
 import {
   BadRequestError,
   HonchoError,
+  NotFoundError,
   type PageResponse,
   UnprocessableEntityError,
   type WorkspaceResponse,
@@ -61,7 +62,7 @@ export function register(server: McpServer, ctx: ToolContext) {
     },
     async ({ workspace_id }) => {
       try {
-        const honcho = ctx.clientFor(workspace_id)
+        const honcho = ctx.readerFor(workspace_id)
         const [metadata, configuration, peerPage, sessionPage] =
           await Promise.all([
             honcho.getMetadata(),
@@ -81,6 +82,45 @@ export function register(server: McpServer, ctx: ToolContext) {
         })
       } catch (e) {
         return failedResult(ctx, `Failed to inspect workspace`, e)
+      }
+    }
+  )
+
+  // ── get_workspace_outline ───────────────────────────────────────────
+  server.registerTool(
+    'get_workspace_outline',
+    {
+      annotations: {
+        title: 'Get Workspace Outline',
+        readOnlyHint: true,
+      },
+      description: [
+        'Get a short map of who and what is in a workspace: its recently active peers, scopes, and sessions, with counts and times.',
+        'Use this first, when you do not yet know which peer, scope, or session IDs to ask about; then read them with the other tools.',
+        'Holds IDs and counts only, never message content. Returns about 500 tokens of text.',
+        'Needs a workspace or admin key.',
+      ].join('\n'),
+      inputSchema: {
+        workspace_id: workspaceIdSchema(ctx),
+      },
+    },
+    async ({ workspace_id }) => {
+      const prefix = 'Failed to get workspace outline'
+      try {
+        const honcho = ctx.readerFor(workspace_id)
+        const outline = await honcho.http.get<{ content: string }>(
+          `/v3/workspaces/${honcho.workspaceId}/outline`
+        )
+        return textResult(outline.content)
+      } catch (e) {
+        // The web framework's own 404, for a route it doesn't have. A missing
+        // workspace names the workspace instead.
+        if (e instanceof NotFoundError && e.message === 'Not Found') {
+          return errorResult(
+            `${prefix}: this Honcho server doesn't have workspace outlines. Upgrade it to use this tool.`
+          )
+        }
+        return failedResult(ctx, prefix, e)
       }
     }
   )
@@ -254,7 +294,7 @@ export function register(server: McpServer, ctx: ToolContext) {
         )
       }
       try {
-        const honcho = ctx.clientFor(workspace_id)
+        const honcho = ctx.readerFor(workspace_id)
         const peer = peer_id ? await honcho.peer(peer_id) : null
         const messageOptions = {
           filters: message_filters,
@@ -376,7 +416,7 @@ export function register(server: McpServer, ctx: ToolContext) {
       include_evidence,
     }) => {
       try {
-        const client = ctx.clientFor(workspace_id)
+        const client = ctx.readerFor(workspace_id)
         const options = {
           session: session_id,
           scope,
@@ -425,14 +465,12 @@ export function register(server: McpServer, ctx: ToolContext) {
     },
     async ({ workspace_id, peer_id, session_id }) => {
       try {
-        const honcho = ctx.clientFor(workspace_id)
+        const honcho = ctx.readerFor(workspace_id)
         let metadata: Record<string, unknown>
         if (session_id) {
-          const session = await honcho.session(session_id)
-          metadata = await session.getMetadata()
+          metadata = await honcho.sessionMetadata(session_id)
         } else if (peer_id) {
-          const peer = await honcho.peer(peer_id)
-          metadata = await peer.getMetadata()
+          metadata = await honcho.peerMetadata(peer_id)
         } else {
           metadata = await honcho.getMetadata()
         }

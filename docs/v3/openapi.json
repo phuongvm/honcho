@@ -13,7 +13,7 @@
       "name": "GNU Affero General Public License v3.0",
       "url": "https://github.com/plastic-labs/honcho/blob/main/LICENSE"
     },
-    "version": "3.9.0"
+    "version": "3.10.0"
   },
   "servers": [
     {
@@ -464,6 +464,66 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/QueueStatus"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v3/workspaces/{workspace_id}/outline": {
+      "get": {
+        "tags": [
+          "workspaces"
+        ],
+        "summary": "Get Workspace Outline",
+        "description": "Get an outline of a workspace: a short text map of who and what is in it.\n\n`content` is ready to put in an agent's prompt. It lists the most recently active\npeers, scopes and sessions in about 500 tokens, and counts the rest. The same rows\nare returned as data. An outline holds IDs, counts and times, never message\ncontent, and is made without an LLM call.\n\nIt names everyone in the workspace, so it needs a workspace or admin key, and an\nagent that talks to your end users shouldn't be given it.",
+        "operationId": "get_workspace_outline_v3_workspaces__workspace_id__outline_get",
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "workspace_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "title": "Workspace Id"
+            }
+          },
+          {
+            "name": "full",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Return every peer, scope and session, with every participant and exact times, instead of the most recent ones that fit in a prompt. A workspace with more than 100,000 of them in total is refused with a 422.",
+              "default": false,
+              "title": "Full"
+            },
+            "description": "Return every peer, scope and session, with every participant and exact times, instead of the most recent ones that fit in a prompt. A workspace with more than 100,000 of them in total is refused with a 422."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspaceOutline"
                 }
               }
             }
@@ -4401,7 +4461,7 @@
           "ingest"
         ],
         "summary": "Peers",
-        "description": "The peers created for imported accounts, most records first.\n\nEach lists its accounts (source, ID and display name), how many records\nthey wrote, and whether the peer is modeled. With `since` or `until`,\n`messages` counts the records in that window and the list is ranked by it;\npeers with none there are listed with 0. Only workspace and admin keys may\ncall it.\nExperimental: ingest may change or stop working without notice.",
+        "description": "The peers created for imported accounts, most records first.\n\nEach lists its accounts (source, ID and display name), how many records\nthey wrote, how many are held for review and since when, and whether the\npeer is modeled. With `since` or `until`, `messages` counts the records in\nthat window and the list is ranked by it; peers with none there are listed\nwith 0. With `held`, only the peers with held records are listed. Only\nworkspace and admin keys may call it.\nExperimental: ingest may change or stop working without notice.",
         "operationId": "peers_v3_workspaces__workspace_id__ingest_peers_get",
         "security": [
           {
@@ -4457,6 +4517,18 @@
               "title": "Until"
             },
             "description": "Count only records whose message is from before this time"
+          },
+          {
+            "name": "held",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Only peers with records held for review",
+              "default": false,
+              "title": "Held"
+            },
+            "description": "Only peers with records held for review"
           },
           {
             "name": "page",
@@ -5685,7 +5757,7 @@
           "ingest"
         ],
         "summary": "List Suggestions",
-        "description": "What the organizer noticed about the imports, strongest first, with the evidence.\n\nA `same_person` suggestion names two accounts that look like one person,\nas they were when it was made, the peer each maps to now (`linked` once\nthey're one), and the person accepting it would keep (`keeps`). A `bot`\none names an account that looks like a bot its source didn't flag, and a\n`noisy_session` one a session whose records come mostly from bots\n(`excluded` once they're no longer modeled). During the dry run the\norganizer applies a `high` `same_person` suggestion on its own (`applied`)\nunless the workspace's `organizer.apply` is false; nothing else changes\nuntil a suggestion is accepted. The evidence can reveal that two accounts\nare one person, so only workspace and admin keys may call it.\n\nExperimental: ingest may change or stop working without notice.",
+        "description": "What the organizer noticed about the imports, strongest first, with the evidence.\n\nA `same_peer` suggestion names two accounts that look like one person,\nas they were when it was made, the peer each maps to now (`linked` once\nthey're one), and the person accepting it would keep (`keeps`). A `bot`\none names an account that looks like a bot its source didn't flag, and a\n`noisy_session` one a session whose records come mostly from bots\n(`excluded` once they're no longer modeled). During the dry run the\norganizer applies a `high` `same_peer` suggestion on its own (`applied`)\nunless the workspace's `organizer.apply` is false; nothing else changes\nuntil a suggestion is accepted. An open `same_peer` suggestion whose\naccounts are already one peer, through other links, is left out unless\n`include_linked` is true, and isn't counted in the status: an unlink that\nsplits them brings it back. The evidence can reveal that two accounts\nare one person, so only workspace and admin keys may call it.\n\nExperimental: ingest may change or stop working without notice.",
         "operationId": "list_suggestions_v3_workspaces__workspace_id__ingest_suggestions_get",
         "security": [
           {
@@ -5763,16 +5835,28 @@
               "anyOf": [
                 {
                   "type": "string",
-                  "pattern": "^(same_person|bot|noisy_session)$"
+                  "pattern": "^(same_peer|bot|noisy_session)$"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "description": "Only this kind: `same_person`, `bot` or `noisy_session`",
+              "description": "Only this kind: `same_peer`, `bot` or `noisy_session`",
               "title": "Kind"
             },
-            "description": "Only this kind: `same_person`, `bot` or `noisy_session`"
+            "description": "Only this kind: `same_peer`, `bot` or `noisy_session`"
+          },
+          {
+            "name": "include_linked",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Also list open `same_peer` suggestions whose accounts are already one peer, which leave nothing to decide",
+              "default": false,
+              "title": "Include Linked"
+            },
+            "description": "Also list open `same_peer` suggestions whose accounts are already one peer, which leave nothing to decide"
           },
           {
             "name": "page",
@@ -5889,7 +5973,7 @@
           "ingest"
         ],
         "summary": "Accept",
-        "description": "Accept a suggestion.\n\nA `same_person` suggestion is `POST /ingest/link` for its two peers,\nkeeping the one in its `keeps` (or `keep`): during the dry run their\nstored records move, and after it the import must be reset first, as for\na link. Accepting a pair that is already one person just marks it\naccepted, which is how a person confirms a suggestion the organizer\napplied. A `bot` suggestion turns `observe_me` off\nfor the account's peer, refused when that peer holds other accounts\ntoo; a `noisy_session` one turns reasoning off for the session. Both apply\nto records derived from then on, as excluding them by hand does. Only\nworkspace and admin keys may call it.\n\nExperimental: ingest may change or stop working without notice.",
+        "description": "Accept a suggestion.\n\nA `same_peer` suggestion is `POST /ingest/link` for its two peers,\nkeeping the one in its `keeps` (or `keep`): during the dry run their\nstored records move, and after it the import must be reset first, as for\na link. Accepting a pair that is already one person just marks it\naccepted, which is how a person confirms a suggestion the organizer\napplied. A `bot` suggestion turns `observe_me` off\nfor the account's peer, refused when that peer holds other accounts\ntoo; a `noisy_session` one turns reasoning off for the session. Both apply\nto records derived from then on, as excluding them by hand does. Only\nworkspace and admin keys may call it.\n\nExperimental: ingest may change or stop working without notice.",
         "operationId": "accept_v3_workspaces__workspace_id__ingest_suggestions__suggestion_id__accept_post",
         "security": [
           {
@@ -6100,7 +6184,7 @@
           "ingest"
         ],
         "summary": "Undo",
-        "description": "Take back the link an applied or accepted `same_person` suggestion made.\n\nOnly during the dry run. Every account the link moved goes back to the\npeer it was on before, with its stored records and its places in\nsessions; one unlinked by hand since stays where it is. The suggestion\nbecomes `dismissed`, so the organizer never applies it again.\nLogged in `GET /ingest/decisions`. Only workspace and admin keys may call\nit.\n\nExperimental: ingest may change or stop working without notice.",
+        "description": "Take back the link an applied or accepted `same_peer` suggestion made.\n\nOnly during the dry run. Every account the link moved goes back to the\npeer it was on before, with its stored records and its places in\nsessions; one unlinked by hand since stays where it is. The suggestion\nbecomes `dismissed`, so the organizer never applies it again.\nLogged in `GET /ingest/decisions`. Only workspace and admin keys may call\nit.\n\nExperimental: ingest may change or stop working without notice.",
         "operationId": "undo_v3_workspaces__workspace_id__ingest_suggestions__suggestion_id__undo_post",
         "security": [
           {
@@ -9796,7 +9880,7 @@
           "kind": {
             "type": "string",
             "enum": [
-              "same_person",
+              "same_peer",
               "bot",
               "noisy_session"
             ],
@@ -10392,6 +10476,19 @@
             "description": "Records its accounts wrote that are held for review, not written yet",
             "default": 0
           },
+          "held_since": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Held Since",
+            "description": "When its first held account was held; null when nothing is held. Unless someone links, releases or discards it, it's released as a new peer once the workspace's hold window has passed, or waits while an open suggestion names it"
+          },
           "modeled": {
             "type": "boolean",
             "title": "Modeled",
@@ -10982,12 +11079,12 @@
           "kind": {
             "type": "string",
             "enum": [
-              "same_person",
+              "same_peer",
               "bot",
               "noisy_session"
             ],
             "title": "Kind",
-            "description": "`same_person`: two accounts that look like one person. `bot`: an account that looks like a bot its source didn't flag. `noisy_session`: a session whose records come mostly from bots"
+            "description": "`same_peer`: two accounts that look like one person. `bot`: an account that looks like a bot its source didn't flag. `noisy_session`: a session whose records come mostly from bots"
           },
           "stage": {
             "type": "string",
@@ -11026,7 +11123,7 @@
           "linked": {
             "type": "boolean",
             "title": "Linked",
-            "description": "For `same_person`: the two accounts map to one person now, however it happened"
+            "description": "For `same_peer`: the two accounts map to one person now, however it happened"
           },
           "excluded": {
             "type": "boolean",
@@ -11044,7 +11141,7 @@
               }
             ],
             "title": "Keeps",
-            "description": "For `same_person`: the person accepting it keeps, whose name and configuration stay (unless `keep` names the other): a peer a link can't merge away, else the account with the most complete name, then the one with more records. Null when accepting links nothing: dismissed, an account is gone, or they're one person already"
+            "description": "For `same_peer`: the person accepting it keeps, whose name and configuration stay (unless `keep` names the other): a peer a link can't merge away, else the account with the most complete name, then the one with more records. Null when accepting links nothing: dismissed, an account is gone, or they're one person already"
           },
           "accounts": {
             "items": {
@@ -11052,7 +11149,7 @@
             },
             "type": "array",
             "title": "Accounts",
-            "description": "The two accounts of `same_person`, or the one account of `bot`"
+            "description": "The two accounts of `same_peer`, or the one account of `bot`"
           },
           "session": {
             "anyOf": [
@@ -11093,7 +11190,7 @@
           "refreshed_at"
         ],
         "title": "IngestSuggestion",
-        "description": "Something the organizer noticed about an import, and why.\n\nDuring the dry run the organizer applies a `same_person` suggestion it is\nconfident about (`applied`), unless the workspace turns that off; anything\nelse waits for a person."
+        "description": "Something the organizer noticed about an import, and why.\n\nDuring the dry run the organizer applies a `same_peer` suggestion it is\nconfident about (`applied`), unless the workspace turns that off; anything\nelse waits for a person."
       },
       "IngestSuggestionAccept": {
         "properties": {
@@ -11108,12 +11205,12 @@
               }
             ],
             "title": "Keep",
-            "description": "For `same_person` only: the peer to keep. By default the suggestion's `keeps`"
+            "description": "For `same_peer` only: the peer to keep. By default the suggestion's `keeps`"
           }
         },
         "type": "object",
         "title": "IngestSuggestionAccept",
-        "description": "Which person to keep when accepting a `same_person` suggestion."
+        "description": "Which person to keep when accepting a `same_peer` suggestion."
       },
       "IngestSuggestionAccepted": {
         "properties": {
@@ -11870,7 +11967,7 @@
               }
             ],
             "title": "Apply",
-            "description": "Whether the organizer links two accounts it is confident are one person (a `high` `same_person` suggestion) on its own during the dry run, instead of waiting for a person. Each one can be undone, and a dismissed suggestion is never applied. `false` leaves every suggestion for a person. Unset means `true`."
+            "description": "Whether the organizer links two accounts it is confident are one person (a `high` `same_peer` suggestion) on its own during the dry run, instead of waiting for a person. Each one can be undone, and a dismissed suggestion is never applied. `false` leaves every suggestion for a person. Unset means `true`."
           },
           "hold_new_accounts": {
             "anyOf": [
@@ -11900,6 +11997,141 @@
         },
         "type": "object",
         "title": "OrganizerConfiguration"
+      },
+      "OutlinePeer": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "session_count": {
+            "type": "integer",
+            "title": "Session Count",
+            "description": "Number of sessions this peer is in"
+          },
+          "last_message_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Message At",
+            "description": "When this peer last sent a message. Null if it never has. Messages dated in the future don't count."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "session_count"
+        ],
+        "title": "OutlinePeer"
+      },
+      "OutlineScope": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "session_count": {
+            "type": "integer",
+            "title": "Session Count",
+            "description": "Number of sessions in this scope"
+          },
+          "last_message_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Message At",
+            "description": "Time of the latest message in this scope's sessions. Null if they have none. Messages dated in the future don't count. In a default outline, a scope with no recent messages can have the time of the message written last instead, which is older if messages were backfilled."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "session_count"
+        ],
+        "title": "OutlineScope"
+      },
+      "OutlineSession": {
+        "properties": {
+          "id": {
+            "type": "string",
+            "title": "Id"
+          },
+          "peer_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "title": "Peer Ids",
+            "description": "The participants the text names: a few by default, all of them with `full`"
+          },
+          "peer_count": {
+            "type": "integer",
+            "title": "Peer Count",
+            "description": "Number of participants in the session"
+          },
+          "message_count": {
+            "type": "integer",
+            "title": "Message Count",
+            "description": "Number of messages in the session"
+          },
+          "last_message_at": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Message At",
+            "description": "Time of the session's latest message. Null if it has none. Messages dated in the future don't count. In a default outline, a session with no recent messages can have the time of the message written last instead, which is older if messages were backfilled."
+          }
+        },
+        "type": "object",
+        "required": [
+          "id",
+          "peer_ids",
+          "peer_count",
+          "message_count"
+        ],
+        "title": "OutlineSession"
+      },
+      "OutlineTotals": {
+        "properties": {
+          "peers": {
+            "type": "integer",
+            "title": "Peers"
+          },
+          "sessions": {
+            "type": "integer",
+            "title": "Sessions"
+          },
+          "scopes": {
+            "type": "integer",
+            "title": "Scopes"
+          }
+        },
+        "type": "object",
+        "required": [
+          "peers",
+          "sessions",
+          "scopes"
+        ],
+        "title": "OutlineTotals",
+        "description": "How many peers, sessions and scopes the whole workspace has."
       },
       "Page_Conclusion_": {
         "properties": {
@@ -14392,6 +14624,49 @@
         ],
         "title": "WorkspaceMessageSearchOptions",
         "description": "Workspace-level message search options, extended with `scope`."
+      },
+      "WorkspaceOutline": {
+        "properties": {
+          "content": {
+            "type": "string",
+            "title": "Content",
+            "description": "The outline as text, ready to put in a prompt"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/OutlineTotals"
+          },
+          "peers": {
+            "items": {
+              "$ref": "#/components/schemas/OutlinePeer"
+            },
+            "type": "array",
+            "title": "Peers"
+          },
+          "scopes": {
+            "items": {
+              "$ref": "#/components/schemas/OutlineScope"
+            },
+            "type": "array",
+            "title": "Scopes"
+          },
+          "sessions": {
+            "items": {
+              "$ref": "#/components/schemas/OutlineSession"
+            },
+            "type": "array",
+            "title": "Sessions"
+          }
+        },
+        "type": "object",
+        "required": [
+          "content",
+          "totals",
+          "peers",
+          "scopes",
+          "sessions"
+        ],
+        "title": "WorkspaceOutline",
+        "description": "Who and what is in a workspace, as text for a prompt and as data.\n\nThe lists hold the same rows as the text, most recently active first."
       },
       "WorkspaceSessionGet": {
         "properties": {

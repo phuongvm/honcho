@@ -34,7 +34,7 @@ Set `X-Honcho-Plugin` on the connection to name whatever configured it: `<name>/
 
 ## Available Tools
 
-**Workspace:** `list_workspaces` (id, metadata, created_at), `create_workspace` (get-or-create with optional metadata), `inspect_workspace` (aggregates metadata, configuration, and peer/session IDs), `search` (semantic search scoped by optional peer/session/scope params), `workspace_chat` (reasoned answer across all peers; optional session / scope recall bounds), `get_metadata`, `set_metadata`
+**Workspace:** `list_workspaces` (id, metadata, created_at), `create_workspace` (get-or-create with optional metadata), `inspect_workspace` (aggregates metadata, configuration, and peer/session IDs), `get_workspace_outline` (short text map of the recently active peers, scopes and sessions; workspace or admin key), `search` (semantic search scoped by optional peer/session/scope params), `workspace_chat` (reasoned answer across all peers; optional session / scope recall bounds), `get_metadata`, `set_metadata`
 
 **Peers:** `create_peer`, `list_peers`, `chat` (reasoned answer about one peer; optional session / scope / sessions recall bounds), `get_peer_card`, `set_peer_card`, `get_peer_context`, `get_representation` (optional session / scope / sessions recall bounds)
 
@@ -55,9 +55,10 @@ src/
   http.ts               # Streamable HTTP host (bun src/http.ts / Docker)
   server.ts             # createServer() — registers all tools on an McpServer
   config.ts             # HonchoConfig, parseConfig(), Honcho clients + X-Honcho-* headers
+  reader.ts             # HonchoReader, the client read-only tools use: creates nothing
   types.ts              # ToolContext, result helpers
   tools/
-    workspace.ts        # inspect, list, search, workspace_chat, metadata
+    workspace.ts        # inspect, outline, list, search, workspace_chat, metadata
     peers.ts            # CRUD, chat (session / scope / sessions recall bounds), card, context, representation
     scopes.ts           # list/create scopes, scope membership, backfill status
     sessions.ts         # CRUD, peers, messages, inspect, context, clone
@@ -186,6 +187,22 @@ Worker (`bun dev`, port 8787) or HTTP host (`bun run http`, port 3000):
 bunx mcp-remote http://localhost:8787 \
   --header "Authorization:Bearer <key>"
 ```
+
+### Conformance
+
+CI runs the official [MCP conformance suite](https://github.com/modelcontextprotocol/conformance)
+against both HTTP hosts. No Honcho key is needed: a stand-in Honcho answers the
+token check. Arguments after the host go to the suite.
+
+```bash
+bun run conformance worker    # the Worker, under wrangler dev
+bun run conformance http      # src/http.ts
+bun run conformance http --scenario tools-list
+```
+
+Failures for features this server does not have (prompts, resources, logging,
+and so on) are listed in `conformance/expected-failures/`. Remove an entry when
+its feature lands: the run fails on a listed failure that starts passing.
 
 ### Deploy
 

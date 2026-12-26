@@ -4,6 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **Before opening a PR or filing an issue**, read [If you're an agent](CONTRIBUTING.md#if-youre-an-agent) in `CONTRIBUTING.md`. Pull requests are limited to maintainers (write access); everyone else files an issue. Issues follow [Filing an issue](CONTRIBUTING.md#filing-an-issue).
 
+**This repo is public.** Never put private references (Linear or Sentry IDs and links, Claude session links, internal dashboards, staging hosts, customer details) in code, comments, commits, PRs or issues, even when a tool adds them by default. See the [`pre-pr` skill](skills/pre-pr/SKILL.md#3-remove-private-references).
+
 # Honcho Overview
 
 ## What is Honcho?
@@ -42,7 +44,7 @@ Honcho uses a peer-based model where both users and agents are represented as "p
 
 All API routes follow the pattern: `/v3/{resource}/{id}/{action}`. Most "list/search" endpoints are `POST` so they can accept rich filter bodies.
 
-- **Workspaces**: Create, list, update, search
+- **Workspaces**: Create, list, update, search, outline (`GET /workspaces/{id}/outline`: a prompt-sized text map of the recent peers, scopes and sessions, IDs and counts only)
 - **Peers**: Create, list, update, chat (dialectic), messages, representation
 - **Sessions**: Create, list, update, delete, clone, manage peers, get context
 - **Messages**: Create (batch up to 100), upload (file), list, get, update
@@ -201,7 +203,7 @@ The Dreamer is an orchestrated multi-specialist system that runs during schedule
 
 - **Trigger**: Scheduled via `DreamScheduler` (`src/dreamer/dream_scheduler.py`) or explicit dream task on the queue.
 - **Strategy**: Surprisal-based prioritization (`src/dreamer/surprisal.py`) selects which conclusions to expand. The orchestrator (`orchestrator.run_dream`) runs two specialist phases:
-  1. **DeductionSpecialist** (`specialists.py`) — produces deductive conclusions from explicit conclusions. Tools: `get_recent_observations`, `search_memory`, `search_messages`, `create_observations_deductive`, `delete_observations`, `update_peer_card`.
+  1. **DeductionSpecialist** (`specialists.py`) — produces deductive conclusions from explicit conclusions. Tools: `get_recent_observations`, `search_memory`, `get_source_messages` (the messages a conclusion was drawn from), `search_messages`, `create_observations_deductive`, `delete_observations`, `update_peer_card`.
   2. **InductionSpecialist** — produces inductive conclusions from explicit + deductive conclusions. Tools: same discovery set + `create_observations_inductive`, `update_peer_card`.
 - **Reasoning trees** (`src/dreamer/trees/`, migration `f1a2b3c4d5e6_add_reasoning_tree_columns`): each conclusion links to its premises and downstream conclusions, enabling `get_reasoning_chain` traversal at recall time.
 - **Output**: Deductive/inductive conclusions, consolidated redundancies, updated peer cards.
@@ -252,6 +254,7 @@ src/
 │   ├── peer.py, peer_card.py, representation.py  (RepresentationManager)
 │   ├── session.py, tenant.py, webhook.py, workspace.py
 │   ├── graph.py          # Conclusion graph query, columns, overview and text
+│   ├── outline.py        # Rows of a workspace outline (text: utils/outline.py)
 ├── routers/             # FastAPI route handlers (all under /v3)
 │   ├── workspaces.py, peers.py (dialectic /chat lives here), sessions.py
 │   ├── messages.py, conclusions.py, graph.py, keys.py, tenants.py, webhooks.py
