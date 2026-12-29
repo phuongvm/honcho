@@ -11,6 +11,11 @@ from src.schemas.api import (
     ConclusionCreate,
     ConclusionGet,
     ConclusionQuery,
+    DeletionConflictPreview,
+    DeletionPreview,
+    DeletionPreviewConclusions,
+    DeletionPreviewCounts,
+    DeletionTarget,
     DialecticOptions,
     DialecticResponse,
     DialecticStreamChunk,
@@ -55,6 +60,7 @@ from src.schemas.api import (
     IngestResetResponse,
     IngestResponse,
     IngestSessionSummary,
+    IngestSourceDryRun,
     IngestStatus,
     IngestSuggestion,
     IngestSuggestionAccept,
@@ -167,6 +173,11 @@ from src.schemas.internal import (
 )
 
 __all__ = [
+    "DeletionConflictPreview",
+    "DeletionPreview",
+    "DeletionPreviewConclusions",
+    "DeletionPreviewCounts",
+    "DeletionTarget",
     # configuration
     "DialecticConfiguration",
     "DreamConfiguration",
@@ -238,6 +249,7 @@ __all__ = [
     "IngestSuggestionsRefresh",
     "IngestSyncForgotten",
     "IngestSyncSource",
+    "IngestSourceDryRun",
     "IngestSyncState",
     "IngestSyncStateSave",
     "IngestResetResponse",
